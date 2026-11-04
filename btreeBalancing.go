@@ -52,3 +52,32 @@ func nodeSplit3(old BNode) (uint16, [3]BNode) {
 	assert(leftleft.nbytes() <= BTREE_PAGE_SIZE)
 	return 3, [3]BNode{leftleft, middle, right}
 }
+
+// Порог для мержа — 1/4 страницы
+
+// shouldMerge решает, надо ли сливать обновлённого ребёнка
+// Сначала пробуем левого соседа, потом правого
+func shouldMerge(
+	tree *BTree, node BNode,
+	idx uint16, updated BNode,
+) (int, BNode) {
+	if updated.nbytes() > BTREE_PAGE_SIZE/4 {
+		return 0, BNode{} // узел достаточно набрал массы
+	}
+
+	if idx > 0 {
+		sibling := BNode(tree.GetNode(node.getPtr(idx - 1)))
+		merged := sibling.nbytes() + updated.nbytes() - HEADER
+		if merged <= BTREE_PAGE_SIZE {
+			return -1, sibling // left
+		}
+	}
+	if idx+1 < node.nkeys() {
+		sibling := BNode(tree.GetNode(node.getPtr(idx + 1)))
+		merged := sibling.nbytes() + updated.nbytes() - HEADER
+		if merged <= BTREE_PAGE_SIZE {
+			return +1, sibling // right
+		}
+	}
+	return 0, BNode{}
+}
