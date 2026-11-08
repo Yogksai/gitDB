@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"syscall"
 
 	"GitDB/btree"
@@ -15,19 +16,24 @@ import (
 //   - durability, после Set данные переживут вырубание света
 //   - atomicity, после сбоя видно либо старую версию либо новую, без каши
 //
-// пока файл только растет, освобожденные страницы никто не переиспользует (это free list потом)
+// освобожденные страницы уходят в free list и потом переиспользуются
 type KV struct {
 	Path string
 	fd   int
 	tree btree.BTree
+	free FreeList
 	// файл замаплен кусками, старые куски не трогаем никогда (см extendMmap)
 	mmap struct {
 		total  int      // сколько замаплено, может быть больше файла
 		chunks [][]byte // куски mmap
 	}
+	// страницы текущего обновления, которые еще не записаны
+	// раньше тут был просто список дописанных, но теперь страницы
+	// переиспользуются по старым номерам, поэтому мапа номер -> содержимое
 	page struct {
-		flushed uint64   // сколько страниц уже в файле
-		pending [][]byte // новые страницы, еще не записанные
+		flushed uint64            // сколько страниц уже в файле
+		nappend uint64            // сколько из updates дописываются в конец
+		updates map[uint64][]byte // все измененные страницы
 	}
 	failed bool // прошлое обновление упало, мету надо переписать
 }
@@ -79,8 +85,12 @@ func createFileSync(file string) (int, error) {
 
 func (db *KV) Open() (err error) {
 	db.tree.GetNode = db.pageRead
-	db.tree.NewNode = db.pageAppend
-	db.tree.DelNode = func(uint64) {} // пока место не переиспользуем
+	db.tree.NewNode = db.pageAlloc
+	db.tree.DelNode = db.free.PushTail
+	db.free.get = db.pageRead
+	db.free.new = db.pageAppend
+	db.free.set = db.pageWrite
+	db.page.updates = map[uint64][]byte{}
 
 	fd, err := createFileSync(db.Path)
 	if err != nil {
@@ -106,7 +116,11 @@ func (db *KV) Open() (err error) {
 	if err := extendMmap(db, int(stat.Size)); err != nil {
 		return err
 	}
-	return readRoot(db, stat.Size)
+	if err := readRoot(db, stat.Size); err != nil {
+		return err
+	}
+	db.free.SetMaxSeq() // освобожденное в прошлые разы уже можно брать
+	return nil
 }
 
 // после Close слайсы из mmap читать нельзя, будет segfault, поэтому Get отдает копию
@@ -178,7 +192,8 @@ func updateOrRevert(db *KV, meta []byte) error {
 
 func revert(db *KV, meta []byte) {
 	loadMeta(db, meta)
-	db.page.pending = db.page.pending[:0]
+	db.page.nappend = 0
+	clear(db.page.updates)
 }
 
 // Двухфазная запись
@@ -202,7 +217,12 @@ func updateFile(db *KV) error {
 	if err := updateRoot(db); err != nil {
 		return err
 	}
-	return syscall.Fsync(db.fd)
+	if err := syscall.Fsync(db.fd); err != nil {
+		return err
+	}
+	// новая версия на диске, освобожденное в этом обновлении больше никому не нужно
+	db.free.SetMaxSeq()
+	return nil
 }
 
 // Страницы читаем через mmap, а пишем через pwrite, это один и тот же page cache
@@ -212,7 +232,16 @@ func updateFile(db *KV) error {
 // а на новую часть файла делаем еще один mmap
 // каждый новый кусок не меньше всех прошлых вместе, так кусков будет O(log размера)
 
+// страницу могли уже поменять в этом обновлении, поэтому сначала смотрим в updates
 func (db *KV) pageRead(ptr uint64) []byte {
+	if node, ok := db.page.updates[ptr]; ok {
+		return node
+	}
+	return db.pageReadFile(ptr)
+}
+
+func (db *KV) pageReadFile(ptr uint64) []byte {
+	assert(ptr < db.page.flushed)
 	start := uint64(0)
 	for _, chunk := range db.mmap.chunks {
 		end := start + uint64(len(chunk))/btree.BTREE_PAGE_SIZE
@@ -248,25 +277,53 @@ func extendMmap(db *KV, size int) error {
 
 // новая страница получает номер сразу за концом файла, пока лежит в памяти
 func (db *KV) pageAppend(node []byte) uint64 {
-	ptr := db.page.flushed + uint64(len(db.page.pending))
-	db.page.pending = append(db.page.pending, node)
+	ptr := db.page.flushed + db.page.nappend
+	db.page.nappend++
+	db.page.updates[ptr] = node
 	return ptr
 }
 
+// для дерева, сначала пробуем free list и только если пусто дописываем
+func (db *KV) pageAlloc(node []byte) uint64 {
+	if ptr := db.free.PopHead(); ptr != 0 {
+		db.page.updates[ptr] = node
+		return ptr
+	}
+	return db.pageAppend(node)
+}
+
+// для free list, ее ноды меняются на месте
+// mmap только на чтение, поэтому копируем страницу в память и меняем копию
+func (db *KV) pageWrite(ptr uint64) []byte {
+	if node, ok := db.page.updates[ptr]; ok {
+		return node
+	}
+	node := make([]byte, btree.BTREE_PAGE_SIZE)
+	copy(node, db.pageReadFile(ptr))
+	db.page.updates[ptr] = node
+	return node
+}
+
+// пишем по возрастанию номеров, диску так приятнее
 func writePages(db *KV) error {
-	size := (int(db.page.flushed) + len(db.page.pending)) * btree.BTREE_PAGE_SIZE
+	size := int(db.page.flushed+db.page.nappend) * btree.BTREE_PAGE_SIZE
 	if err := extendMmap(db, size); err != nil {
 		return err
 	}
-	offset := int64(db.page.flushed * btree.BTREE_PAGE_SIZE)
-	for _, page := range db.page.pending {
-		if err := pwriteFull(db.fd, page, offset); err != nil {
+	ptrs := make([]uint64, 0, len(db.page.updates))
+	for ptr := range db.page.updates {
+		ptrs = append(ptrs, ptr)
+	}
+	slices.Sort(ptrs)
+	for _, ptr := range ptrs {
+		offset := int64(ptr * btree.BTREE_PAGE_SIZE)
+		if err := pwriteFull(db.fd, db.page.updates[ptr], offset); err != nil {
 			return err
 		}
-		offset += btree.BTREE_PAGE_SIZE
 	}
-	db.page.flushed += uint64(len(db.page.pending))
-	db.page.pending = db.page.pending[:0]
+	db.page.flushed += db.page.nappend
+	db.page.nappend = 0
+	clear(db.page.updates)
 	return nil
 }
 

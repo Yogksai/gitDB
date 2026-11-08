@@ -11,40 +11,56 @@ import (
 
 // мета страница, нулевая в файле
 //
-//	| sig | root_ptr | page_used |
-//	| 16B |    8B    |    8B     |
+//	| sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq |
+//	| 16B |    8B    |    8B     |    8B     |    8B    |    8B     |    8B    |
 //
-// 32 байта пишутся одним pwrite, а это меньше сектора, так что запись атомарная
+// 64 байта пишутся одним pwrite, это меньше сектора, так что запись атомарная
 // (ну типа, большинство дисков так умеют)
-const DB_SIG = "GitDBmetaPage001"
+const DB_SIG = "GitDBmetaPage002" // 001 был без free list, его уже не прочитать
+
+const META_SIZE = 64
 
 func saveMeta(db *KV) []byte {
-	var data [32]byte
+	var data [META_SIZE]byte
 	copy(data[:16], DB_SIG)
 	binary.LittleEndian.PutUint64(data[16:], db.tree.Root)
 	binary.LittleEndian.PutUint64(data[24:], db.page.flushed)
+	binary.LittleEndian.PutUint64(data[32:], db.free.headPage)
+	binary.LittleEndian.PutUint64(data[40:], db.free.headSeq)
+	binary.LittleEndian.PutUint64(data[48:], db.free.tailPage)
+	binary.LittleEndian.PutUint64(data[56:], db.free.tailSeq)
 	return data[:]
 }
 
 func loadMeta(db *KV, data []byte) {
 	db.tree.Root = binary.LittleEndian.Uint64(data[16:])
 	db.page.flushed = binary.LittleEndian.Uint64(data[24:])
+	db.free.headPage = binary.LittleEndian.Uint64(data[32:])
+	db.free.headSeq = binary.LittleEndian.Uint64(data[40:])
+	db.free.tailPage = binary.LittleEndian.Uint64(data[48:])
+	db.free.tailSeq = binary.LittleEndian.Uint64(data[56:])
 }
 
 func readRoot(db *KV, fileSize int64) error {
-	if fileSize == 0 {
-		db.page.flushed = 1 // мету запишем при первом Set
-		return nil
+	empty := fileSize == 0
+	if !empty {
+		if fileSize < btree.BTREE_PAGE_SIZE {
+			return errors.New("bad meta page: file is too small")
+		}
+		// файл есть а мету ни разу не записали, упали на самом первом обновлении
+		empty = bytes.Equal(db.mmap.chunks[0][:META_SIZE], make([]byte, META_SIZE))
 	}
-	if fileSize < btree.BTREE_PAGE_SIZE {
-		return errors.New("bad meta page: file is too small")
-	}
-	data := db.mmap.chunks[0][:32]
-	if bytes.Equal(data, make([]byte, 32)) {
-		// файл есть а мету ни разу не записали, упали на первом Set
+	if empty {
+		// в списке всегда есть хотя бы одна нода, иначе куча крайних случаев
+		// так что пустая база это мета + страница 1 под free list
 		db.page.flushed = 1
-		return nil
+		node := db.pageAppend(make([]byte, btree.BTREE_PAGE_SIZE))
+		db.free.headPage = node
+		db.free.tailPage = node
+		return updateFile(db)
 	}
+
+	data := db.mmap.chunks[0][:META_SIZE]
 	if string(data[:16]) != DB_SIG {
 		return errors.New("bad signature: not a database file")
 	}
@@ -52,11 +68,16 @@ func readRoot(db *KV, fileSize int64) error {
 
 	// мете тоже не доверяем на слово
 	maxPages := uint64(fileSize / btree.BTREE_PAGE_SIZE)
-	if db.page.flushed < 1 || db.page.flushed > maxPages {
+	free := &db.free
+	switch {
+	case db.page.flushed < 2 || db.page.flushed > maxPages:
 		return fmt.Errorf("bad meta page: %d pages used, file has %d", db.page.flushed, maxPages)
-	}
-	if db.tree.Root >= db.page.flushed {
+	case db.tree.Root >= db.page.flushed:
 		return errors.New("bad meta page: root pointer out of range")
+	case free.headPage == 0 || free.headPage >= db.page.flushed ||
+		free.tailPage == 0 || free.tailPage >= db.page.flushed ||
+		free.headSeq > free.tailSeq:
+		return errors.New("bad meta page: invalid free list")
 	}
 	return nil
 }
