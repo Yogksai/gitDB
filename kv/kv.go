@@ -150,6 +150,20 @@ func (db *KV) Set(key []byte, val []byte) error {
 	return updateOrRevert(db, meta)
 }
 
+// Set с режимом, возвращает поменялось ли что то
+func (db *KV) Update(key []byte, val []byte, mode int) (bool, error) {
+	if err := checkLimits(key, val); err != nil {
+		return false, err
+	}
+	meta := saveMeta(db)
+	req := btree.UpdateReq{Key: key, Val: val, Mode: mode}
+	if !db.tree.Update(&req) {
+		return false, nil // ничего не поменялось, писать нечего
+	}
+	err := updateOrRevert(db, meta)
+	return err == nil, err
+}
+
 // если ключа не было дерево не менялось, писать на диск нечего
 func (db *KV) Del(key []byte) (bool, error) {
 	meta := saveMeta(db)

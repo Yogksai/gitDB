@@ -1,0 +1,77 @@
+package table
+
+// Таблицы поверх kv
+// строка таблицы это одна пара в kv
+//   - ключ = префикс таблицы + колонки primary key
+//   - значение = все остальные колонки
+// префикс нужен чтобы таблицы не смешивались в одном дереве
+
+const (
+	TYPE_BYTES = 1 // строка, по факту любые байты
+	TYPE_INT64 = 2
+)
+
+// Value одна ячейка, Type говорит какое поле живое
+// 0 значит пусто, значения нет
+type Value struct {
+	Type uint32
+	I64  int64
+	Str  []byte
+}
+
+// Record строка, колонки и значения по порядку
+type Record struct {
+	Cols []string
+	Vals []Value
+}
+
+func (rec *Record) AddStr(col string, val []byte) *Record {
+	rec.Cols = append(rec.Cols, col)
+	rec.Vals = append(rec.Vals, Value{Type: TYPE_BYTES, Str: val})
+	return rec
+}
+
+func (rec *Record) AddInt64(col string, val int64) *Record {
+	rec.Cols = append(rec.Cols, col)
+	rec.Vals = append(rec.Vals, Value{Type: TYPE_INT64, I64: val})
+	return rec
+}
+
+func (rec *Record) Get(col string) *Value {
+	for i, name := range rec.Cols {
+		if name == col {
+			return &rec.Vals[i]
+		}
+	}
+	return nil
+}
+
+// TableDef схема таблицы
+// первые PKeys колонок это primary key
+type TableDef struct {
+	Name   string
+	Types  []uint32
+	Cols   []string
+	PKeys  int
+	Prefix uint32 // выдается при создании таблицы
+}
+
+// две служебные таблицы, сами лежат в том же kv
+//   - @table схемы всех таблиц, name -> json схемы
+//   - @meta всякая служебка, например следующий свободный префикс
+
+var TDEF_META = &TableDef{
+	Prefix: 1,
+	Name:   "@meta",
+	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:   []string{"key", "val"},
+	PKeys:  1,
+}
+
+var TDEF_TABLE = &TableDef{
+	Prefix: 2,
+	Name:   "@table",
+	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:   []string{"name", "def"},
+	PKeys:  1,
+}

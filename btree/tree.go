@@ -199,3 +199,41 @@ func nodeDelete(tree *BTree, node BNode, idx uint16, key []byte) BNode {
 	}
 	return new
 }
+
+// Режимы обновления, в sql три команды по разному относятся к уже существующей строке
+//   - INSERT только добавляет
+//   - UPDATE только меняет существующее
+//   - UPSERT и то и то
+const (
+	MODE_UPSERT      = 0
+	MODE_UPDATE_ONLY = 1
+	MODE_INSERT_ONLY = 2
+)
+
+type UpdateReq struct {
+	// что пришло
+	Key  []byte
+	Val  []byte
+	Mode int
+	// что получилось
+	Added bool // ключа не было и его добавили
+}
+
+// Update это Insert с режимом, возвращает поменялось ли дерево
+// в книге предлагают протащить режим внутрь treeInsert, мне лень,
+// поэтому сначала Get а потом обычный Insert, два спуска вместо одного но и хуй с ним
+// если значение то же самое, дерево вообще не трогаем, нечего копировать ноды зря
+func (tree *BTree) Update(req *UpdateReq) bool {
+	old, exists := tree.Get(req.Key)
+	switch {
+	case req.Mode == MODE_UPDATE_ONLY && !exists:
+		return false
+	case req.Mode == MODE_INSERT_ONLY && exists:
+		return false
+	case exists && bytes.Equal(old, req.Val):
+		return false
+	}
+	tree.Insert(req.Key, req.Val)
+	req.Added = !exists
+	return true
+}
