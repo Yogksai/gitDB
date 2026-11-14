@@ -174,6 +174,11 @@ func (db *KV) Del(key []byte) (bool, error) {
 	return err == nil, err
 }
 
+// итератор по дереву для range запросов
+func (db *KV) Seek(key []byte, cmp int) *btree.BIter {
+	return db.tree.Seek(key, cmp)
+}
+
 // Что делать после ошибки записи или fsync
 //
 // читать дальше можно, просто делаем вид что обновления не было

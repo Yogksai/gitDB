@@ -42,7 +42,8 @@ func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
 	for i := tdef.PKeys; i < len(tdef.Cols); i++ {
 		values[i].Type = tdef.Types[i]
 	}
-	decodeValues(val, values[tdef.PKeys:])
+	rest := decodeValues(val, values[tdef.PKeys:])
+	assert(len(rest) == 0)
 	rec.Cols = tdef.Cols
 	rec.Vals = values
 	return true, nil
