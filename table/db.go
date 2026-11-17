@@ -30,19 +30,19 @@ func (db *DB) Close() error {
 
 // достает строку по primary key, остальные колонки дописывает в rec
 func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
-	values, err := checkRecord(tdef, *rec, tdef.PKeys)
+	values, err := checkRecord(tdef, *rec, tdef.PKeys())
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
+	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
 	val, ok := db.kv.Get(key)
 	if !ok {
 		return false, nil
 	}
-	for i := tdef.PKeys; i < len(tdef.Cols); i++ {
+	for i := tdef.PKeys(); i < len(tdef.Cols); i++ {
 		values[i].Type = tdef.Types[i]
 	}
-	rest := decodeValues(val, values[tdef.PKeys:])
+	rest := decodeValues(val, values[tdef.PKeys():])
 	assert(len(rest) == 0)
 	rec.Cols = tdef.Cols
 	rec.Vals = values
@@ -142,32 +142,96 @@ func (db *DB) Delete(table string, rec Record) (bool, error) {
 	return dbDelete(db, tdef, rec)
 }
 
+// строку меняем, и индексы за ней
+// если строка уже была, ее старые ключи индексов сносим, потом кладем новые
+// без транзакций это не атомарно, упадем посередине и индекс разъедется с данными
 func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
 	values, err := checkRecord(tdef, rec, len(tdef.Cols))
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
-	val := encodeValues(nil, values[tdef.PKeys:])
-	return db.kv.Update(key, val, mode)
+	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
+	val := encodeValues(nil, values[tdef.PKeys():])
+	req := btree.UpdateReq{Key: key, Val: val, Mode: mode}
+	if _, err = db.kv.Update(&req); err != nil {
+		return false, err
+	}
+	if req.Updated && !req.Added {
+		old := decodeRow(tdef, values[:tdef.PKeys()], req.Old)
+		if err := indexOp(db, tdef, old, INDEX_DEL); err != nil {
+			return false, err
+		}
+	}
+	if req.Updated {
+		if err := indexOp(db, tdef, values, INDEX_ADD); err != nil {
+			return false, err
+		}
+	}
+	return req.Updated, nil
 }
 
 func dbDelete(db *DB, tdef *TableDef, rec Record) (bool, error) {
-	values, err := checkRecord(tdef, rec, tdef.PKeys)
+	values, err := checkRecord(tdef, rec, tdef.PKeys())
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
-	return db.kv.Del(key)
+	req := btree.DeleteReq{Key: encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])}
+	deleted, err := db.kv.Del(&req)
+	if err != nil || !deleted {
+		return false, err
+	}
+	old := decodeRow(tdef, values[:tdef.PKeys()], req.Old)
+	return true, indexOp(db, tdef, old, INDEX_DEL)
+}
+
+// собирает всю строку из pk и закодированного значения
+func decodeRow(tdef *TableDef, pk []Value, val []byte) []Value {
+	values := make([]Value, len(tdef.Cols))
+	copy(values, pk)
+	for i := tdef.PKeys(); i < len(tdef.Cols); i++ {
+		values[i].Type = tdef.Types[i]
+	}
+	rest := decodeValues(val, values[tdef.PKeys():])
+	assert(len(rest) == 0)
+	return values
+}
+
+const (
+	INDEX_ADD = 1
+	INDEX_DEL = 2
+)
+
+// для каждого вторичного индекса добавить или снести ключ этой строки
+func indexOp(db *DB, tdef *TableDef, values []Value, op int) error {
+	for i := 1; i < len(tdef.Indexes); i++ {
+		index := tdef.Indexes[i]
+		indexVals := make([]Value, len(index))
+		for j, col := range index {
+			indexVals[j] = values[slices.Index(tdef.Cols, col)]
+		}
+		key := encodeKey(nil, tdef.Prefixes[i], indexVals)
+		var err error
+		switch op {
+		case INDEX_ADD:
+			_, err = db.kv.Update(&btree.UpdateReq{Key: key, Val: nil, Mode: btree.MODE_UPSERT})
+		case INDEX_DEL:
+			_, err = db.kv.Del(&btree.DeleteReq{Key: key})
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // префиксы до 100 под служебные таблицы, пользовательские с 100
 const TABLE_PREFIX_MIN = 100
 
+// заодно дописывает pk в конец каждого вторичного индекса
 func tableDefCheck(tdef *TableDef) error {
 	bad := tdef.Name == "" || strings.HasPrefix(tdef.Name, "@") ||
 		len(tdef.Cols) == 0 || len(tdef.Cols) != len(tdef.Types) ||
-		tdef.PKeys < 1 || tdef.PKeys > len(tdef.Cols)
+		len(tdef.Indexes) == 0 || len(tdef.Prefixes) != 0
 	if bad {
 		return fmt.Errorf("bad table definition: %s", tdef.Name)
 	}
@@ -179,12 +243,37 @@ func tableDefCheck(tdef *TableDef) error {
 			return fmt.Errorf("bad column type: %s", col)
 		}
 	}
+
+	// pk обязан быть первыми колонками, так значение строки это просто хвост колонок
+	pk := tdef.Indexes[0]
+	if len(pk) == 0 || len(pk) > len(tdef.Cols) || !slices.Equal(pk, tdef.Cols[:len(pk)]) {
+		return errors.New("the primary key must be the first columns")
+	}
+	for i, index := range tdef.Indexes {
+		if len(index) == 0 {
+			return errors.New("empty index")
+		}
+		for j, col := range index {
+			if !slices.Contains(tdef.Cols, col) || slices.Index(index, col) != j {
+				return fmt.Errorf("bad index column: %q", col)
+			}
+		}
+		if i == 0 {
+			continue
+		}
+		for _, col := range pk {
+			if !slices.Contains(index, col) {
+				index = append(index, col)
+			}
+		}
+		tdef.Indexes[i] = index
+	}
 	return nil
 }
 
 // TableNew создает таблицу
 //  1. проверить что такой нет
-//  2. взять следующий префикс из @meta и подвинуть счетчик
+//  2. взять префиксы из @meta (по одному на индекс) и подвинуть счетчик
 //  3. положить схему json-ом в @table
 func (db *DB) TableNew(tdef *TableDef) error {
 	if err := tableDefCheck(tdef); err != nil {
@@ -199,20 +288,23 @@ func (db *DB) TableNew(tdef *TableDef) error {
 		return fmt.Errorf("table exists: %s", tdef.Name)
 	}
 
-	assert(tdef.Prefix == 0)
-	tdef.Prefix = TABLE_PREFIX_MIN
+	prefix := uint32(TABLE_PREFIX_MIN)
 	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
 	ok, err = dbGet(db, TDEF_META, meta)
 	if err != nil {
 		return err
 	}
 	if ok {
-		tdef.Prefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
-		assert(tdef.Prefix > TABLE_PREFIX_MIN)
+		prefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
+		assert(prefix > TABLE_PREFIX_MIN)
 	} else {
 		meta.AddStr("val", make([]byte, 4))
 	}
-	binary.LittleEndian.PutUint32(meta.Get("val").Str, tdef.Prefix+1)
+	for i := range tdef.Indexes {
+		tdef.Prefixes = append(tdef.Prefixes, prefix+uint32(i))
+	}
+	next := prefix + uint32(len(tdef.Indexes))
+	binary.LittleEndian.PutUint32(meta.Get("val").Str, next)
 	if _, err = dbUpdate(db, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
 		return err
 	}

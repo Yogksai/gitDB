@@ -216,7 +216,9 @@ type UpdateReq struct {
 	Val  []byte
 	Mode int
 	// что получилось
-	Added bool // ключа не было и его добавили
+	Added   bool   // ключа не было и его добавили
+	Updated bool   // дерево поменялось (добавили или поменяли значение)
+	Old     []byte // старое значение, нужно чтобы снести старые ключи индексов
 }
 
 // Update это Insert с режимом, возвращает поменялось ли дерево
@@ -233,7 +235,28 @@ func (tree *BTree) Update(req *UpdateReq) bool {
 	case exists && bytes.Equal(old, req.Val):
 		return false
 	}
+	// копия обязательна, old смотрит в страницу которую Insert освободит
+	if exists {
+		req.Old = append([]byte{}, old...)
+	}
 	tree.Insert(req.Key, req.Val)
 	req.Added = !exists
+	req.Updated = true
 	return true
+}
+
+// DeleteReq то же самое для удаления, старое значение нужно для индексов
+type DeleteReq struct {
+	Key []byte
+	Old []byte
+}
+
+// Delete(key) оставил для тестов дерева, а это версия которая отдает старое значение
+func (tree *BTree) Del(req *DeleteReq) bool {
+	old, ok := tree.Get(req.Key)
+	if !ok {
+		return false
+	}
+	req.Old = append([]byte{}, old...)
+	return tree.Delete(req.Key)
 }

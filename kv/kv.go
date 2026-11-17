@@ -142,22 +142,18 @@ func (db *KV) Get(key []byte) ([]byte, bool) {
 }
 
 func (db *KV) Set(key []byte, val []byte) error {
-	if err := checkLimits(key, val); err != nil {
-		return err
-	}
-	meta := saveMeta(db) // запомнили состояние до, чтобы откатиться
-	db.tree.Insert(key, val)
-	return updateOrRevert(db, meta)
+	_, err := db.Update(&btree.UpdateReq{Key: key, Val: val, Mode: btree.MODE_UPSERT})
+	return err
 }
 
 // Set с режимом, возвращает поменялось ли что то
-func (db *KV) Update(key []byte, val []byte, mode int) (bool, error) {
-	if err := checkLimits(key, val); err != nil {
+// запрос целиком, чтобы наверх вернулось старое значение
+func (db *KV) Update(req *btree.UpdateReq) (bool, error) {
+	if err := checkLimits(req.Key, req.Val); err != nil {
 		return false, err
 	}
-	meta := saveMeta(db)
-	req := btree.UpdateReq{Key: key, Val: val, Mode: mode}
-	if !db.tree.Update(&req) {
+	meta := saveMeta(db) // запомнили состояние до, чтобы откатиться
+	if !db.tree.Update(req) {
 		return false, nil // ничего не поменялось, писать нечего
 	}
 	err := updateOrRevert(db, meta)
@@ -165,9 +161,9 @@ func (db *KV) Update(key []byte, val []byte, mode int) (bool, error) {
 }
 
 // если ключа не было дерево не менялось, писать на диск нечего
-func (db *KV) Del(key []byte) (bool, error) {
+func (db *KV) Del(req *btree.DeleteReq) (bool, error) {
 	meta := saveMeta(db)
-	if !db.tree.Delete(key) {
+	if !db.tree.Del(req) {
 		return false, nil
 	}
 	err := updateOrRevert(db, meta)

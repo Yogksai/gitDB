@@ -63,3 +63,106 @@ func TestScanPrimaryKey(t *testing.T) {
 		t.Fatal("бесконечный диапазон пролез")
 	}
 }
+
+// pk из двух колонок, ищем только по первой
+func TestScanPartialKey(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	tdef := &TableDef{
+		Name: "t", Cols: []string{"a", "b", "v"},
+		Types:   []uint32{TYPE_INT64, TYPE_BYTES, TYPE_INT64},
+		Indexes: [][]string{{"a", "b"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+	for a := int64(1); a <= 3; a++ {
+		for _, b := range []string{"x", "y", "z"} {
+			rec := (&Record{}).AddInt64("a", a).AddStr("b", []byte(b)).AddInt64("v", 0)
+			if _, err := db.Insert("t", *rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	scan := func(cmp1 int, key1 Record, cmp2 int, key2 Record) string {
+		sc := &Scanner{Cmp1: cmp1, Key1: key1, Cmp2: cmp2, Key2: key2}
+		if err := db.Scan("t", sc); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for ; sc.Valid(); sc.Next() {
+			var rec Record
+			sc.Deref(&rec)
+			out = append(out, fmt.Sprintf("%d%s", rec.Get("a").I64, rec.Get("b").Str))
+		}
+		return fmt.Sprint(out)
+	}
+	a := func(n int64) Record { return *(&Record{}).AddInt64("a", n) }
+
+	if got := scan(btree.CMP_GE, a(2), btree.CMP_LE, a(2)); got != "[2x 2y 2z]" {
+		t.Error("a = 2:", got)
+	}
+	if got := scan(btree.CMP_GT, a(1), btree.CMP_LE, a(3)); got != "[2x 2y 2z 3x 3y 3z]" {
+		t.Error("1 < a <= 3:", got)
+	}
+	if got := scan(btree.CMP_LE, a(2), btree.CMP_GE, a(2)); got != "[2z 2y 2x]" {
+		t.Error("a = 2 назад:", got)
+	}
+	if got := scan(btree.CMP_GE, Record{}, btree.CMP_LE, Record{}); got != "[1x 1y 1z 2x 2y 2z 3x 3y 3z]" {
+		t.Error("вся таблица:", got)
+	}
+
+	bad := &Scanner{Cmp1: btree.CMP_GE, Key1: *(&Record{}).AddStr("b", []byte("x")),
+		Cmp2: btree.CMP_LE, Key2: *(&Record{}).AddStr("b", []byte("x"))}
+	if err := db.Scan("t", bad); err == nil {
+		t.Error("по b индекса нет, а скан прошел")
+	}
+}
+
+func TestSecondaryIndex(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	tdef := usersDef()
+	tdef.Indexes = append(tdef.Indexes, []string{"age"}, []string{"name"})
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+	upsert := func(id int64, name string, age int64) {
+		if _, err := db.Upsert("users", user(id, name, age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsert(1, "alice", 30)
+	upsert(2, "bob", 25)
+	upsert(3, "carol", 30)
+	upsert(4, "dave", 40)
+
+	age := func(n int64) Record { return *(&Record{}).AddInt64("age", n) }
+	byAge := func(from, to int64) string {
+		sc := &Scanner{Cmp1: btree.CMP_GE, Key1: age(from), Cmp2: btree.CMP_LE, Key2: age(to)}
+		return fmt.Sprint(scanIDs(t, db, "users", sc))
+	}
+	if got := byAge(30, 30); got != "[1 3]" {
+		t.Fatal("age 30:", got)
+	}
+	// старый ключ индекса должен уйти
+	upsert(1, "alice", 41)
+	if got := byAge(30, 30); got != "[3]" {
+		t.Fatal("после апдейта age 30:", got)
+	}
+	if got := byAge(40, 50); got != "[4 1]" {
+		t.Fatal("age 40..50:", got)
+	}
+	if ok, err := db.Delete("users", idKey(3)); !ok || err != nil {
+		t.Fatal("delete", ok, err)
+	}
+	if got := byAge(0, 100); got != "[2 4 1]" {
+		t.Fatal("все по age:", got)
+	}
+
+	name := func(s string) Record { return *(&Record{}).AddStr("name", []byte(s)) }
+	sc := &Scanner{Cmp1: btree.CMP_GT, Key1: name("b"), Cmp2: btree.CMP_LT, Key2: name("e")}
+	if got := fmt.Sprint(scanIDs(t, db, "users", sc)); got != "[2 4]" {
+		t.Fatal("name в (b, e):", got)
+	}
+}

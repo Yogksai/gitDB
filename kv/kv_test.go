@@ -39,7 +39,7 @@ func TestKVPersist(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if ok, err := db.Del([]byte("key0")); !ok || err != nil {
+	if ok, err := db.Del(&btree.DeleteReq{Key: []byte("key0")}); !ok || err != nil {
 		t.Fatal("del", ok, err)
 	}
 	db.Close()

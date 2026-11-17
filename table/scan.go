@@ -3,13 +3,16 @@ package table
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"GitDB/btree"
 )
 
-// Scanner range запрос по primary key
+// Scanner range запрос
 // Key1 Cmp1 это откуда стартуем, Key2 Cmp2 где остановиться
-// например id >= 3 и id <= 6, или наоборот id <= 6 и id >= 3 тогда идем назад
+// например age >= 30 и age <= 40, или наоборот age <= 40 и age >= 30 тогда идем назад
+// колонки ключа должны быть началом какого то индекса (pk или вторичного), его и берем
+// колонок может быть меньше чем в индексе, тогда остальные считаются бесконечностью
 type Scanner struct {
 	Cmp1 int // btree.CMP_*
 	Cmp2 int
@@ -18,6 +21,7 @@ type Scanner struct {
 
 	db     *DB
 	tdef   *TableDef
+	index  int // по какому индексу идем, 0 это pk
 	iter   *btree.BIter
 	keyEnd []byte // закодированный Key2
 }
@@ -39,19 +43,40 @@ func (sc *Scanner) Next() {
 	}
 }
 
+// по pk строка лежит прямо тут
+// по вторичному индексу у нас только ключ, из него достаем pk и идем за строкой еще раз
 func (sc *Scanner) Deref(rec *Record) {
 	assert(sc.Valid())
 	tdef := sc.tdef
 	key, val := sc.iter.Deref()
-	values := make([]Value, len(tdef.Cols))
-	for i := range values {
-		values[i].Type = tdef.Types[i]
+	if sc.index == 0 {
+		values := make([]Value, len(tdef.Cols))
+		for i := range values {
+			values[i].Type = tdef.Types[i]
+		}
+		decodeKey(key, values[:tdef.PKeys()])
+		rest := decodeValues(val, values[tdef.PKeys():])
+		assert(len(rest) == 0)
+		rec.Cols = tdef.Cols
+		rec.Vals = values
+		return
 	}
-	decodeKey(key, values[:tdef.PKeys])
-	rest := decodeValues(val, values[tdef.PKeys:])
-	assert(len(rest) == 0)
-	rec.Cols = tdef.Cols
-	rec.Vals = values
+
+	assert(len(val) == 0)
+	index := tdef.Indexes[sc.index]
+	indexVals := make([]Value, len(index))
+	for i, col := range index {
+		indexVals[i].Type = tdef.Types[slices.Index(tdef.Cols, col)]
+	}
+	decodeKey(key, indexVals)
+	pk := Record{}
+	for _, col := range tdef.Indexes[0] {
+		pk.Cols = append(pk.Cols, col)
+		pk.Vals = append(pk.Vals, indexVals[slices.Index(index, col)])
+	}
+	ok, err := dbGet(sc.db, tdef, &pk)
+	assert(ok && err == nil) // если не нашли то индекс разъехался с данными, пиздец
+	*rec = pk
 }
 
 func (db *DB) Scan(table string, req *Scanner) error {
@@ -69,17 +94,45 @@ func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
 	if !forward && !backward {
 		return errors.New("bad range")
 	}
-	start, err := checkRecord(tdef, req.Key1, tdef.PKeys)
+	if !slices.Equal(req.Key1.Cols, req.Key2.Cols) {
+		return errors.New("bad range: Key1 and Key2 must have the same columns")
+	}
+
+	// первый индекс, который начинается с колонок ключа
+	startsWithKey := func(index []string) bool {
+		cols := req.Key1.Cols
+		return len(index) >= len(cols) && slices.Equal(index[:len(cols)], cols)
+	}
+	req.index = slices.IndexFunc(tdef.Indexes, startsWithKey)
+	if req.index < 0 {
+		return errors.New("no index")
+	}
+
+	start, err := scanKeyValues(tdef, req.Key1)
 	if err != nil {
 		return err
 	}
-	end, err := checkRecord(tdef, req.Key2, tdef.PKeys)
+	end, err := scanKeyValues(tdef, req.Key2)
 	if err != nil {
 		return err
 	}
 	req.db, req.tdef = db, tdef
-	keyStart := encodeKey(nil, tdef.Prefix, start[:tdef.PKeys])
-	req.keyEnd = encodeKey(nil, tdef.Prefix, end[:tdef.PKeys])
+	prefix := tdef.Prefixes[req.index]
+	keyStart := encodeKeyPartial(nil, prefix, start, req.Cmp1)
+	req.keyEnd = encodeKeyPartial(nil, prefix, end, req.Cmp2)
 	req.iter = db.kv.Seek(keyStart, req.Cmp1)
 	return nil
+}
+
+// колонки ключа уже совпали с индексом, осталось проверить типы
+func scanKeyValues(tdef *TableDef, rec Record) ([]Value, error) {
+	if len(rec.Cols) != len(rec.Vals) {
+		return nil, errors.New("bad record: columns and values mismatch")
+	}
+	for i, col := range rec.Cols {
+		if rec.Vals[i].Type != tdef.Types[slices.Index(tdef.Cols, col)] {
+			return nil, fmt.Errorf("bad column type: %s", col)
+		}
+	}
+	return rec.Vals, nil
 }

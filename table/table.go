@@ -5,6 +5,12 @@ package table
 //   - ключ = префикс таблицы + колонки primary key
 //   - значение = все остальные колонки
 // префикс нужен чтобы таблицы не смешивались в одном дереве
+//
+// вторичный индекс это просто еще пачка ключей в том же дереве
+//   - ключ = префикс индекса + колонки индекса + колонки pk
+//   - значение пустое
+// pk дописываем в конец, чтобы ключи были уникальные даже если колонки индекса совпали,
+// и чтобы по ключу индекса потом найти саму строку
 
 const (
 	TYPE_BYTES = 1 // строка, по факту любые байты
@@ -47,13 +53,19 @@ func (rec *Record) Get(col string) *Value {
 }
 
 // TableDef схема таблицы
-// первые PKeys колонок это primary key
+// Indexes[0] это primary key, остальные вторичные индексы
+// у каждого индекса свой префикс, выдаются при создании таблицы
 type TableDef struct {
-	Name   string
-	Types  []uint32
-	Cols   []string
-	PKeys  int
-	Prefix uint32 // выдается при создании таблицы
+	Name     string
+	Types    []uint32
+	Cols     []string
+	Indexes  [][]string
+	Prefixes []uint32
+}
+
+// сколько первых колонок это primary key
+func (tdef *TableDef) PKeys() int {
+	return len(tdef.Indexes[0])
 }
 
 // две служебные таблицы, сами лежат в том же kv
@@ -61,17 +73,17 @@ type TableDef struct {
 //   - @meta всякая служебка, например следующий свободный префикс
 
 var TDEF_META = &TableDef{
-	Prefix: 1,
-	Name:   "@meta",
-	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
-	Cols:   []string{"key", "val"},
-	PKeys:  1,
+	Name:     "@meta",
+	Types:    []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:     []string{"key", "val"},
+	Indexes:  [][]string{{"key"}},
+	Prefixes: []uint32{1},
 }
 
 var TDEF_TABLE = &TableDef{
-	Prefix: 2,
-	Name:   "@table",
-	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
-	Cols:   []string{"name", "def"},
-	PKeys:  1,
+	Name:     "@table",
+	Types:    []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:     []string{"name", "def"},
+	Indexes:  [][]string{{"name"}},
+	Prefixes: []uint32{2},
 }

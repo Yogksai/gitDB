@@ -1,6 +1,7 @@
 package table
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -16,10 +17,10 @@ func openDB(t *testing.T, path string) *DB {
 
 func usersDef() *TableDef {
 	return &TableDef{
-		Name:  "users",
-		Cols:  []string{"id", "name", "age"},
-		Types: []uint32{TYPE_INT64, TYPE_BYTES, TYPE_INT64},
-		PKeys: 1,
+		Name:    "users",
+		Cols:    []string{"id", "name", "age"},
+		Types:   []uint32{TYPE_INT64, TYPE_BYTES, TYPE_INT64},
+		Indexes: [][]string{{"id"}},
 	}
 }
 
@@ -106,7 +107,36 @@ func TestTableCRUD(t *testing.T) {
 	if err := db.TableNew(second); err != nil {
 		t.Fatal(err)
 	}
-	if second.Prefix != TABLE_PREFIX_MIN+1 {
-		t.Fatalf("префикс %d", second.Prefix)
+	if second.Prefixes[0] != TABLE_PREFIX_MIN+1 {
+		t.Fatalf("префикс %v", second.Prefixes)
+	}
+}
+
+func TestTableDefIndexes(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	tdef := &TableDef{
+		Name:    "t1",
+		Cols:    []string{"k1", "k2", "v1", "v2"},
+		Types:   []uint32{TYPE_BYTES, TYPE_INT64, TYPE_BYTES, TYPE_BYTES},
+		Indexes: [][]string{{"k1", "k2"}, {"v1"}, {"v2", "k2"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+	// pk дописался в хвост каждого индекса
+	if got := fmt.Sprint(tdef.Indexes); got != "[[k1 k2] [v1 k1 k2] [v2 k2 k1]]" {
+		t.Fatal(got)
+	}
+	if fmt.Sprint(tdef.Prefixes) != "[100 101 102]" {
+		t.Fatal(tdef.Prefixes)
+	}
+
+	bad := &TableDef{
+		Name: "t2", Cols: []string{"a", "b"}, Types: []uint32{TYPE_INT64, TYPE_INT64},
+		Indexes: [][]string{{"b"}},
+	}
+	if err := db.TableNew(bad); err == nil {
+		t.Fatal("pk не в начале, а таблица создалась")
 	}
 }

@@ -3,6 +3,8 @@ package table
 import (
 	"bytes"
 	"encoding/binary"
+
+	"GitDB/btree"
 )
 
 // Кодирование с сохранением порядка
@@ -15,6 +17,9 @@ import (
 //   0x00 -> 0x01 0x01
 //   0x01 -> 0x01 0x02
 // порядок не ломается, а настоящего 0x00 внутри строки больше нет
+//
+// перед каждым значением байт с типом, он никогда не 0xff,
+// поэтому 0xff в конце ключа больше любого настоящего значения (см encodeKeyPartial)
 
 func escapeString(in []byte) []byte {
 	zeros := bytes.Count(in, []byte{0})
@@ -56,6 +61,7 @@ func unescapeString(in []byte) []byte {
 
 func encodeValues(out []byte, vals []Value) []byte {
 	for _, val := range vals {
+		out = append(out, byte(val.Type))
 		switch val.Type {
 		case TYPE_INT64:
 			flipped := uint64(val.I64) + (1 << 63) // минус теперь меньше плюса
@@ -73,6 +79,8 @@ func encodeValues(out []byte, vals []Value) []byte {
 // типы в out уже должны стоять, возвращает то что осталось после прочитанного
 func decodeValues(in []byte, out []Value) []byte {
 	for i := range out {
+		assert(in[0] == byte(out[i].Type))
+		in = in[1:]
 		switch out[i].Type {
 		case TYPE_INT64:
 			out[i].I64 = int64(binary.BigEndian.Uint64(in[:8]) - (1 << 63))
@@ -98,4 +106,18 @@ func encodeKey(out []byte, prefix uint32, vals []Value) []byte {
 func decodeKey(in []byte, out []Value) {
 	rest := decodeValues(in[4:], out)
 	assert(len(rest) == 0)
+}
+
+// ключ для range запроса, где заданы не все колонки индекса
+// например индекс (a, b), а ищем a > 1, тогда недостающее b это
+//   - минус бесконечность, это просто ничего не дописать
+//   - плюс бесконечность, дописываем 0xff, больше него ничего не бывает
+//
+// для > и <= нужен плюс (a > 1 значит пропустить ВСЕ (1, *)), для >= и < минус
+func encodeKeyPartial(out []byte, prefix uint32, vals []Value, cmp int) []byte {
+	out = encodeKey(out, prefix, vals)
+	if cmp == btree.CMP_GT || cmp == btree.CMP_LE {
+		out = append(out, 0xff)
+	}
+	return out
 }
