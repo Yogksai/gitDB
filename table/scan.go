@@ -19,7 +19,7 @@ type Scanner struct {
 	Key1 Record
 	Key2 Record
 
-	db     *DB
+	tx     *DBTX
 	tdef   *TableDef
 	index  int // по какому индексу идем, 0 это pk
 	iter   *btree.BIter
@@ -74,20 +74,20 @@ func (sc *Scanner) Deref(rec *Record) {
 		pk.Cols = append(pk.Cols, col)
 		pk.Vals = append(pk.Vals, indexVals[slices.Index(index, col)])
 	}
-	ok, err := dbGet(sc.db, tdef, &pk)
+	ok, err := dbGet(sc.tx, tdef, &pk)
 	assert(ok && err == nil) // если не нашли то индекс разъехался с данными, пиздец
 	*rec = pk
 }
 
-func (db *DB) Scan(table string, req *Scanner) error {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Scan(table string, req *Scanner) error {
+	tdef := getTableDef(tx, table)
 	if tdef == nil {
 		return fmt.Errorf("table not found: %s", table)
 	}
-	return dbScan(db, tdef, req)
+	return dbScan(tx, tdef, req)
 }
 
-func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
+func dbScan(tx *DBTX, tdef *TableDef, req *Scanner) error {
 	// направления должны смотреть друг на друга, иначе диапазон бесконечный
 	forward := req.Cmp1 > 0 && req.Cmp2 < 0
 	backward := req.Cmp1 < 0 && req.Cmp2 > 0
@@ -116,11 +116,11 @@ func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
 	if err != nil {
 		return err
 	}
-	req.db, req.tdef = db, tdef
+	req.tx, req.tdef = tx, tdef
 	prefix := tdef.Prefixes[req.index]
 	keyStart := encodeKeyPartial(nil, prefix, start, req.Cmp1)
 	req.keyEnd = encodeKeyPartial(nil, prefix, end, req.Cmp2)
-	req.iter = db.kv.Seek(keyStart, req.Cmp1)
+	req.iter = tx.kv.Seek(keyStart, req.Cmp1)
 	return nil
 }
 

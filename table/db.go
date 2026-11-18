@@ -29,13 +29,13 @@ func (db *DB) Close() error {
 }
 
 // достает строку по primary key, остальные колонки дописывает в rec
-func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
+func dbGet(tx *DBTX, tdef *TableDef, rec *Record) (bool, error) {
 	values, err := checkRecord(tdef, *rec, tdef.PKeys())
 	if err != nil {
 		return false, err
 	}
 	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
-	val, ok := db.kv.Get(key)
+	val, ok := tx.kv.Get(key)
 	if !ok {
 		return false, nil
 	}
@@ -86,15 +86,15 @@ var internalTables = map[string]*TableDef{
 	"@table": TDEF_TABLE,
 }
 
-func getTableDef(db *DB, name string) *TableDef {
+func getTableDef(tx *DBTX, name string) *TableDef {
 	if tdef, ok := internalTables[name]; ok {
 		return tdef
 	}
-	if tdef, ok := db.tables[name]; ok {
+	if tdef, ok := tx.db.tables[name]; ok {
 		return tdef
 	}
 	rec := (&Record{}).AddStr("name", []byte(name))
-	ok, err := dbGet(db, TDEF_TABLE, rec)
+	ok, err := dbGet(tx, TDEF_TABLE, rec)
 	assert(err == nil)
 	if !ok {
 		return nil
@@ -102,50 +102,50 @@ func getTableDef(db *DB, name string) *TableDef {
 	tdef := &TableDef{}
 	err = json.Unmarshal(rec.Get("def").Str, tdef)
 	assert(err == nil)
-	db.tables[name] = tdef
+	tx.db.tables[name] = tdef
 	return tdef
 }
 
-func (db *DB) Get(table string, rec *Record) (bool, error) {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Get(table string, rec *Record) (bool, error) {
+	tdef := getTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	return dbGet(db, tdef, rec)
+	return dbGet(tx, tdef, rec)
 }
 
-func (db *DB) Insert(table string, rec Record) (bool, error) {
-	return db.Set(table, rec, btree.MODE_INSERT_ONLY)
+func (tx *DBTX) Insert(table string, rec Record) (bool, error) {
+	return tx.Set(table, rec, btree.MODE_INSERT_ONLY)
 }
 
-func (db *DB) Update(table string, rec Record) (bool, error) {
-	return db.Set(table, rec, btree.MODE_UPDATE_ONLY)
+func (tx *DBTX) Update(table string, rec Record) (bool, error) {
+	return tx.Set(table, rec, btree.MODE_UPDATE_ONLY)
 }
 
-func (db *DB) Upsert(table string, rec Record) (bool, error) {
-	return db.Set(table, rec, btree.MODE_UPSERT)
+func (tx *DBTX) Upsert(table string, rec Record) (bool, error) {
+	return tx.Set(table, rec, btree.MODE_UPSERT)
 }
 
-func (db *DB) Set(table string, rec Record, mode int) (bool, error) {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
+	tdef := getTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	return dbUpdate(db, tdef, rec, mode)
+	return dbUpdate(tx, tdef, rec, mode)
 }
 
-func (db *DB) Delete(table string, rec Record) (bool, error) {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Delete(table string, rec Record) (bool, error) {
+	tdef := getTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	return dbDelete(db, tdef, rec)
+	return dbDelete(tx, tdef, rec)
 }
 
 // строку меняем, и индексы за ней
 // если строка уже была, ее старые ключи индексов сносим, потом кладем новые
-// без транзакций это не атомарно, упадем посередине и индекс разъедется с данными
-func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
+// все в одной транзакции, так что индекс с данными не разъедется
+func dbUpdate(tx *DBTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	values, err := checkRecord(tdef, rec, len(tdef.Cols))
 	if err != nil {
 		return false, err
@@ -153,35 +153,34 @@ func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
 	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
 	val := encodeValues(nil, values[tdef.PKeys():])
 	req := btree.UpdateReq{Key: key, Val: val, Mode: mode}
-	if _, err = db.kv.Update(&req); err != nil {
+	if _, err = tx.kv.Update(&req); err != nil {
 		return false, err
 	}
 	if req.Updated && !req.Added {
 		old := decodeRow(tdef, values[:tdef.PKeys()], req.Old)
-		if err := indexOp(db, tdef, old, INDEX_DEL); err != nil {
+		if err := indexOp(tx, tdef, old, INDEX_DEL); err != nil {
 			return false, err
 		}
 	}
 	if req.Updated {
-		if err := indexOp(db, tdef, values, INDEX_ADD); err != nil {
+		if err := indexOp(tx, tdef, values, INDEX_ADD); err != nil {
 			return false, err
 		}
 	}
 	return req.Updated, nil
 }
 
-func dbDelete(db *DB, tdef *TableDef, rec Record) (bool, error) {
+func dbDelete(tx *DBTX, tdef *TableDef, rec Record) (bool, error) {
 	values, err := checkRecord(tdef, rec, tdef.PKeys())
 	if err != nil {
 		return false, err
 	}
 	req := btree.DeleteReq{Key: encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])}
-	deleted, err := db.kv.Del(&req)
-	if err != nil || !deleted {
-		return false, err
+	if !tx.kv.Del(&req) {
+		return false, nil
 	}
 	old := decodeRow(tdef, values[:tdef.PKeys()], req.Old)
-	return true, indexOp(db, tdef, old, INDEX_DEL)
+	return true, indexOp(tx, tdef, old, INDEX_DEL)
 }
 
 // собирает всю строку из pk и закодированного значения
@@ -202,7 +201,7 @@ const (
 )
 
 // для каждого вторичного индекса добавить или снести ключ этой строки
-func indexOp(db *DB, tdef *TableDef, values []Value, op int) error {
+func indexOp(tx *DBTX, tdef *TableDef, values []Value, op int) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
 		index := tdef.Indexes[i]
 		indexVals := make([]Value, len(index))
@@ -213,9 +212,9 @@ func indexOp(db *DB, tdef *TableDef, values []Value, op int) error {
 		var err error
 		switch op {
 		case INDEX_ADD:
-			_, err = db.kv.Update(&btree.UpdateReq{Key: key, Val: nil, Mode: btree.MODE_UPSERT})
+			_, err = tx.kv.Update(&btree.UpdateReq{Key: key, Val: nil, Mode: btree.MODE_UPSERT})
 		case INDEX_DEL:
-			_, err = db.kv.Del(&btree.DeleteReq{Key: key})
+			tx.kv.Del(&btree.DeleteReq{Key: key})
 		}
 		if err != nil {
 			return err
@@ -275,12 +274,12 @@ func tableDefCheck(tdef *TableDef) error {
 //  1. проверить что такой нет
 //  2. взять префиксы из @meta (по одному на индекс) и подвинуть счетчик
 //  3. положить схему json-ом в @table
-func (db *DB) TableNew(tdef *TableDef) error {
+func (tx *DBTX) TableNew(tdef *TableDef) error {
 	if err := tableDefCheck(tdef); err != nil {
 		return err
 	}
 	table := (&Record{}).AddStr("name", []byte(tdef.Name))
-	ok, err := dbGet(db, TDEF_TABLE, table)
+	ok, err := dbGet(tx, TDEF_TABLE, table)
 	if err != nil {
 		return err
 	}
@@ -290,7 +289,7 @@ func (db *DB) TableNew(tdef *TableDef) error {
 
 	prefix := uint32(TABLE_PREFIX_MIN)
 	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
-	ok, err = dbGet(db, TDEF_META, meta)
+	ok, err = dbGet(tx, TDEF_META, meta)
 	if err != nil {
 		return err
 	}
@@ -305,13 +304,14 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	}
 	next := prefix + uint32(len(tdef.Indexes))
 	binary.LittleEndian.PutUint32(meta.Get("val").Str, next)
-	if _, err = dbUpdate(db, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
+	if _, err = dbUpdate(tx, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
 		return err
 	}
 
 	val, err := json.Marshal(tdef)
 	assert(err == nil)
 	table.AddStr("def", val)
-	_, err = dbUpdate(db, TDEF_TABLE, *table, btree.MODE_INSERT_ONLY)
+	_, err = dbUpdate(tx, TDEF_TABLE, *table, btree.MODE_INSERT_ONLY)
+	tx.tablesChanged = true
 	return err
 }

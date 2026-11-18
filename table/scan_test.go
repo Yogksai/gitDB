@@ -10,7 +10,10 @@ import (
 
 func scanIDs(t *testing.T, db *DB, table string, sc *Scanner) []int64 {
 	t.Helper()
-	if err := db.Scan(table, sc); err != nil {
+	var tx DBTX
+	db.Begin(&tx)
+	defer db.Abort(&tx)
+	if err := tx.Scan(table, sc); err != nil {
 		t.Fatal(err)
 	}
 	var ids []int64
@@ -20,6 +23,13 @@ func scanIDs(t *testing.T, db *DB, table string, sc *Scanner) []int64 {
 		ids = append(ids, rec.Get("id").I64)
 	}
 	return ids
+}
+
+func scanErr(db *DB, table string, sc *Scanner) error {
+	var tx DBTX
+	db.Begin(&tx)
+	defer db.Abort(&tx)
+	return tx.Scan(table, sc)
 }
 
 func idKey(id int64) Record { return *(&Record{}).AddInt64("id", id) }
@@ -59,7 +69,7 @@ func TestScanPrimaryKey(t *testing.T) {
 	}
 
 	bad := &Scanner{Cmp1: btree.CMP_GE, Key1: idKey(1), Cmp2: btree.CMP_GE, Key2: idKey(2)}
-	if err := db.Scan("users", bad); err == nil {
+	if err := scanErr(db, "users", bad); err == nil {
 		t.Fatal("бесконечный диапазон пролез")
 	}
 }
@@ -86,7 +96,10 @@ func TestScanPartialKey(t *testing.T) {
 	}
 	scan := func(cmp1 int, key1 Record, cmp2 int, key2 Record) string {
 		sc := &Scanner{Cmp1: cmp1, Key1: key1, Cmp2: cmp2, Key2: key2}
-		if err := db.Scan("t", sc); err != nil {
+		var tx DBTX
+		db.Begin(&tx)
+		defer db.Abort(&tx)
+		if err := tx.Scan("t", sc); err != nil {
 			t.Fatal(err)
 		}
 		var out []string
@@ -114,7 +127,7 @@ func TestScanPartialKey(t *testing.T) {
 
 	bad := &Scanner{Cmp1: btree.CMP_GE, Key1: *(&Record{}).AddStr("b", []byte("x")),
 		Cmp2: btree.CMP_LE, Key2: *(&Record{}).AddStr("b", []byte("x"))}
-	if err := db.Scan("t", bad); err == nil {
+	if err := scanErr(db, "t", bad); err == nil {
 		t.Error("по b индекса нет, а скан прошел")
 	}
 }
