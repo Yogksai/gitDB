@@ -11,14 +11,14 @@ import (
 
 // мета страница, нулевая в файле
 //
-//	| sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq |
-//	| 16B |    8B    |    8B     |    8B     |    8B    |    8B     |    8B    |
+//	| sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq | version |
+//	| 16B |    8B    |    8B     |    8B     |    8B    |    8B     |    8B    |   8B    |
 //
-// 64 байта пишутся одним pwrite, это меньше сектора, так что запись атомарная
+// 72 байта пишутся одним pwrite, это меньше сектора, так что запись атомарная
 // (ну типа, большинство дисков так умеют)
-const DB_SIG = "GitDBmetaPage002" // 001 был без free list, его уже не прочитать
+const DB_SIG = "GitDBmetaPage003" // старые форматы не читаем
 
-const META_SIZE = 64
+const META_SIZE = 72
 
 func saveMeta(db *KV) []byte {
 	var data [META_SIZE]byte
@@ -29,6 +29,7 @@ func saveMeta(db *KV) []byte {
 	binary.LittleEndian.PutUint64(data[40:], db.free.headSeq)
 	binary.LittleEndian.PutUint64(data[48:], db.free.tailPage)
 	binary.LittleEndian.PutUint64(data[56:], db.free.tailSeq)
+	binary.LittleEndian.PutUint64(data[64:], db.version)
 	return data[:]
 }
 
@@ -39,6 +40,7 @@ func loadMeta(db *KV, data []byte) {
 	db.free.headSeq = binary.LittleEndian.Uint64(data[40:])
 	db.free.tailPage = binary.LittleEndian.Uint64(data[48:])
 	db.free.tailSeq = binary.LittleEndian.Uint64(data[56:])
+	db.version = binary.LittleEndian.Uint64(data[64:])
 }
 
 func readRoot(db *KV, fileSize int64) error {

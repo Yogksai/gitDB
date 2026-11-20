@@ -9,8 +9,10 @@ import (
 // Free list, список страниц которые можно переиспользовать
 // это связный список прямо на диске, каждая нода это страница с кучей номеров
 //
-//	| next | pointers |
-//	|  8B  |  n * 8B  |
+//	| next | (pointer, version) * n |
+//	|  8B  |        n * 16B         |
+//
+// версия это когда страницу освободили, пока есть читатель старше нее, страницу не трогаем
 //
 // работает как очередь, берем с головы, кладем в хвост
 // ноды списка меняются на месте (не copy-on-write), но это ок
@@ -19,7 +21,7 @@ import (
 type LNode []byte
 
 const FREE_LIST_HEADER = 8
-const FREE_LIST_CAP = (btree.BTREE_PAGE_SIZE - FREE_LIST_HEADER) / 8 // 511 номеров на страницу
+const FREE_LIST_CAP = (btree.BTREE_PAGE_SIZE - FREE_LIST_HEADER) / 16 // 255 штук на страницу
 
 func (node LNode) getNext() uint64 {
 	return binary.LittleEndian.Uint64(node[0:8])
@@ -29,14 +31,17 @@ func (node LNode) setNext(next uint64) {
 	binary.LittleEndian.PutUint64(node[0:8], next)
 }
 
-func (node LNode) getPtr(idx int) uint64 {
+func (node LNode) getItem(idx int) (ptr uint64, version uint64) {
 	assert(0 <= idx && idx < FREE_LIST_CAP)
-	return binary.LittleEndian.Uint64(node[FREE_LIST_HEADER+8*idx:])
+	offset := FREE_LIST_HEADER + 16*idx
+	return binary.LittleEndian.Uint64(node[offset:]), binary.LittleEndian.Uint64(node[offset+8:])
 }
 
-func (node LNode) setPtr(idx int, ptr uint64) {
+func (node LNode) setItem(idx int, ptr uint64, version uint64) {
 	assert(0 <= idx && idx < FREE_LIST_CAP)
-	binary.LittleEndian.PutUint64(node[FREE_LIST_HEADER+8*idx:], ptr)
+	offset := FREE_LIST_HEADER + 16*idx
+	binary.LittleEndian.PutUint64(node[offset:], ptr)
+	binary.LittleEndian.PutUint64(node[offset+8:], version)
 }
 
 // позиция в списке это не индекс, а seq который только растет
@@ -55,6 +60,14 @@ type FreeList struct {
 	// то что освободили в текущем обновлении еще нужно старой версии дерева на диске,
 	// если сейчас отдать эти страницы и упасть, старое дерево будет перезаписано
 	maxSeq uint64
+
+	oldestReader uint64 // версия самого старого читателя, его страницы трогать нельзя
+	curVersion   uint64 // версия коммита, ею помечаем освобожденное
+}
+
+// через функцию, если версии когда нибудь переполнятся будет одно место где чинить
+func versionBefore(a, b uint64) bool {
+	return a < b
 }
 
 func seqToIndex(seq uint64) int {
@@ -72,7 +85,10 @@ func popHead(fl *FreeList) (ptr uint64, head uint64) {
 		return 0, 0
 	}
 	node := LNode(fl.get(fl.headPage))
-	ptr = node.getPtr(seqToIndex(fl.headSeq))
+	ptr, version := node.getItem(seqToIndex(fl.headSeq))
+	if versionBefore(fl.oldestReader, version) {
+		return 0, 0 // кто то еще читает дерево где эта страница живая
+	}
 	fl.headSeq++
 	if seqToIndex(fl.headSeq) == 0 {
 		// нода головы закончилась, переходим на следующую
@@ -92,7 +108,7 @@ func (fl *FreeList) PopHead() uint64 {
 }
 
 func (fl *FreeList) PushTail(ptr uint64) {
-	LNode(fl.set(fl.tailPage)).setPtr(seqToIndex(fl.tailSeq), ptr)
+	LNode(fl.set(fl.tailPage)).setItem(seqToIndex(fl.tailSeq), ptr, fl.curVersion)
 	fl.tailSeq++
 	if seqToIndex(fl.tailSeq) != 0 {
 		return
@@ -108,7 +124,7 @@ func (fl *FreeList) PushTail(ptr uint64) {
 	if head != 0 {
 		// если popHead выкинул старую голову, кладем ее в новый хвост
 		// через PushTail нельзя, будет рекурсия
-		LNode(fl.set(fl.tailPage)).setPtr(0, head)
+		LNode(fl.set(fl.tailPage)).setItem(0, head, fl.curVersion)
 		fl.tailSeq++
 	}
 }

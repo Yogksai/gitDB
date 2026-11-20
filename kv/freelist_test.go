@@ -9,9 +9,11 @@ import (
 func TestLNode(t *testing.T) {
 	node := LNode(make([]byte, btree.BTREE_PAGE_SIZE))
 	node.setNext(42)
-	node.setPtr(0, 7)
-	node.setPtr(FREE_LIST_CAP-1, 9) // последний слот тоже влезает
-	if node.getNext() != 42 || node.getPtr(0) != 7 || node.getPtr(FREE_LIST_CAP-1) != 9 {
+	node.setItem(0, 7, 1)
+	node.setItem(FREE_LIST_CAP-1, 9, 2) // последний слот тоже влезает
+	firstPtr, firstVer := node.getItem(0)
+	lastPtr, lastVer := node.getItem(FREE_LIST_CAP - 1)
+	if node.getNext() != 42 || firstPtr != 7 || firstVer != 1 || lastPtr != 9 || lastVer != 2 {
 		t.Fatal("LNode читает не то что записали")
 	}
 }

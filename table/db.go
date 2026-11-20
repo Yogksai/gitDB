@@ -7,15 +7,17 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"GitDB/btree"
 	"GitDB/kv"
 )
 
 type DB struct {
-	Path   string
-	kv     kv.KV
-	tables map[string]*TableDef // кэш схем, чтобы каждый раз не лезть в @table
+	Path     string
+	kv       kv.KV
+	tables   map[string]*TableDef // кэш схем, чтобы каждый раз не лезть в @table
+	tablesMu sync.Mutex           // транзакции теперь параллельные, а мапа нет
 }
 
 func (db *DB) Open() error {
@@ -90,7 +92,10 @@ func getTableDef(tx *DBTX, name string) *TableDef {
 	if tdef, ok := internalTables[name]; ok {
 		return tdef
 	}
-	if tdef, ok := tx.db.tables[name]; ok {
+	tx.db.tablesMu.Lock()
+	tdef, ok := tx.db.tables[name]
+	tx.db.tablesMu.Unlock()
+	if ok {
 		return tdef
 	}
 	rec := (&Record{}).AddStr("name", []byte(name))
@@ -99,10 +104,12 @@ func getTableDef(tx *DBTX, name string) *TableDef {
 	if !ok {
 		return nil
 	}
-	tdef := &TableDef{}
+	tdef = &TableDef{}
 	err = json.Unmarshal(rec.Get("def").Str, tdef)
 	assert(err == nil)
+	tx.db.tablesMu.Lock()
 	tx.db.tables[name] = tdef
+	tx.db.tablesMu.Unlock()
 	return tdef
 }
 

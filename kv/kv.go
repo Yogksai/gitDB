@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"sync"
 	"syscall"
 
 	"GitDB/btree"
@@ -30,6 +31,12 @@ type KV struct {
 		updates map[uint64][]byte // все измененные страницы
 	}
 	failed bool // прошлое обновление упало, мету надо переписать
+
+	// для параллельных транзакций
+	version uint64        // растет на каждый коммит, лежит в мете
+	ongoing []uint64      // версии транзакций которые сейчас открыты
+	history []CommittedTX // что меняли недавние коммиты, для поиска конфликтов
+	mutex   sync.Mutex    // Begin Commit Abort по одному
 }
 
 var errKeyEmpty = errors.New("key must not be empty")
@@ -43,7 +50,7 @@ func checkLimits(key []byte, val []byte) error {
 		return errKeyEmpty
 	case len(key) > btree.BTREE_MAX_KEY_SIZE:
 		return errKeyTooLong
-	case len(val) > btree.BTREE_MAX_VAL_SIZE:
+	case len(val) > btree.BTREE_MAX_VAL_SIZE-1: // -1 под флаг в pending дереве транзакции
 		return errValTooLong
 	}
 	return nil
@@ -130,7 +137,10 @@ func (db *KV) Close() error {
 // простые операции, одна операция = одна транзакция
 
 func (db *KV) Get(key []byte) ([]byte, bool) {
-	val, ok := db.tree.Get(key)
+	var tx KVTX
+	db.Begin(&tx)
+	defer db.Abort(&tx)
+	val, ok := tx.Get(key)
 	if !ok {
 		return nil, false
 	}
@@ -232,8 +242,13 @@ func (db *KV) pageRead(ptr uint64) []byte {
 
 func (db *KV) pageReadFile(ptr uint64) []byte {
 	assert(ptr < db.page.flushed)
+	return mmapRead(ptr, db.mmap.chunks)
+}
+
+// читатель ходит со своей копией chunks, писатель в это время может добавить новый кусок
+func mmapRead(ptr uint64, chunks [][]byte) []byte {
 	start := uint64(0)
-	for _, chunk := range db.mmap.chunks {
+	for _, chunk := range chunks {
 		end := start + uint64(len(chunk))/btree.BTREE_PAGE_SIZE
 		if ptr < end {
 			offset := btree.BTREE_PAGE_SIZE * (ptr - start)

@@ -24,7 +24,7 @@ func (db *DB) Begin(tx *DBTX) {
 func (db *DB) Commit(tx *DBTX) error {
 	err := db.kv.Commit(&tx.kv)
 	if err != nil && tx.tablesChanged {
-		clear(db.tables)
+		db.clearTableCache()
 	}
 	return err
 }
@@ -32,8 +32,14 @@ func (db *DB) Commit(tx *DBTX) error {
 func (db *DB) Abort(tx *DBTX) {
 	db.kv.Abort(&tx.kv)
 	if tx.tablesChanged {
-		clear(db.tables)
+		db.clearTableCache()
 	}
+}
+
+func (db *DB) clearTableCache() {
+	db.tablesMu.Lock()
+	clear(db.tables)
+	db.tablesMu.Unlock()
 }
 
 // простые операции без явной транзакции, каждая в своей

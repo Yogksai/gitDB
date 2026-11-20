@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"GitDB/btree"
 )
 
 func TestKVTXCommitAbort(t *testing.T) {
@@ -13,7 +15,7 @@ func TestKVTXCommitAbort(t *testing.T) {
 	var tx KVTX
 	db.Begin(&tx)
 	for i := 0; i < 100; i++ {
-		db.tree.Insert([]byte(fmt.Sprint("k", i)), []byte("v"))
+		tx.Update(&btree.UpdateReq{Key: []byte(fmt.Sprint("k", i)), Val: []byte("v")})
 	}
 	if err := db.Commit(&tx); err != nil {
 		t.Fatal(err)
@@ -22,9 +24,9 @@ func TestKVTXCommitAbort(t *testing.T) {
 	// все снесли, добавили new и передумали
 	db.Begin(&tx)
 	for i := 0; i < 100; i++ {
-		db.tree.Delete([]byte(fmt.Sprint("k", i)))
+		tx.Del(&btree.DeleteReq{Key: []byte(fmt.Sprint("k", i))})
 	}
-	db.tree.Insert([]byte("new"), []byte("x"))
+	tx.Update(&btree.UpdateReq{Key: []byte("new"), Val: []byte("x")})
 	db.Abort(&tx)
 
 	if _, ok := db.Get([]byte("new")); ok {

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"GitDB/btree"
+	"GitDB/kv"
 )
 
 // Scanner range запрос
@@ -21,9 +22,9 @@ type Scanner struct {
 
 	tx     *DBTX
 	tdef   *TableDef
-	index  int // по какому индексу идем, 0 это pk
-	iter   *btree.BIter
-	keyEnd []byte // закодированный Key2
+	index  int              // по какому индексу идем, 0 это pk
+	iter   *kv.CombinedIter // свои изменения + снимок
+	keyEnd []byte           // закодированный Key2
 }
 
 func (sc *Scanner) Valid() bool {
@@ -36,11 +37,7 @@ func (sc *Scanner) Valid() bool {
 
 func (sc *Scanner) Next() {
 	assert(sc.Valid())
-	if sc.Cmp1 > 0 {
-		sc.iter.Next()
-	} else {
-		sc.iter.Prev()
-	}
+	sc.iter.Next() // направление итератор уже знает
 }
 
 // по pk строка лежит прямо тут
@@ -120,7 +117,7 @@ func dbScan(tx *DBTX, tdef *TableDef, req *Scanner) error {
 	prefix := tdef.Prefixes[req.index]
 	keyStart := encodeKeyPartial(nil, prefix, start, req.Cmp1)
 	req.keyEnd = encodeKeyPartial(nil, prefix, end, req.Cmp2)
-	req.iter = tx.kv.Seek(keyStart, req.Cmp1)
+	req.iter = tx.kv.Seek(keyStart, req.Cmp1, req.keyEnd, req.Cmp2)
 	return nil
 }
 
