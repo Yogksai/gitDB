@@ -88,7 +88,7 @@ var internalTables = map[string]*TableDef{
 	"@table": TDEF_TABLE,
 }
 
-func getTableDef(tx *DBTX, name string) *TableDef {
+func GetTableDef(tx *DBTX, name string) *TableDef {
 	if tdef, ok := internalTables[name]; ok {
 		return tdef
 	}
@@ -114,7 +114,7 @@ func getTableDef(tx *DBTX, name string) *TableDef {
 }
 
 func (tx *DBTX) Get(table string, rec *Record) (bool, error) {
-	tdef := getTableDef(tx, table)
+	tdef := GetTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
@@ -134,7 +134,7 @@ func (tx *DBTX) Upsert(table string, rec Record) (bool, error) {
 }
 
 func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
-	tdef := getTableDef(tx, table)
+	tdef := GetTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
@@ -142,7 +142,7 @@ func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
 }
 
 func (tx *DBTX) Delete(table string, rec Record) (bool, error) {
-	tdef := getTableDef(tx, table)
+	tdef := GetTableDef(tx, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}

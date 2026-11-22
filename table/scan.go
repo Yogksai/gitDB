@@ -12,8 +12,9 @@ import (
 // Scanner range запрос
 // Key1 Cmp1 это откуда стартуем, Key2 Cmp2 где остановиться
 // например age >= 30 и age <= 40, или наоборот age <= 40 и age >= 30 тогда идем назад
-// колонки ключа должны быть началом какого то индекса (pk или вторичного), его и берем
+// колонки обоих ключей должны быть началом какого то индекса (pk или вторичного), его и берем
 // колонок может быть меньше чем в индексе, тогда остальные считаются бесконечностью
+// ключи могут быть разной длины, например (a, b) > (1, 1) и a <= 2
 type Scanner struct {
 	Cmp1 int // btree.CMP_*
 	Cmp2 int
@@ -42,7 +43,7 @@ func (sc *Scanner) Next() {
 
 // по pk строка лежит прямо тут
 // по вторичному индексу у нас только ключ, из него достаем pk и идем за строкой еще раз
-func (sc *Scanner) Deref(rec *Record) {
+func (sc *Scanner) Deref(rec *Record) error {
 	assert(sc.Valid())
 	tdef := sc.tdef
 	key, val := sc.iter.Deref()
@@ -56,7 +57,7 @@ func (sc *Scanner) Deref(rec *Record) {
 		assert(len(rest) == 0)
 		rec.Cols = tdef.Cols
 		rec.Vals = values
-		return
+		return nil
 	}
 
 	assert(len(val) == 0)
@@ -72,12 +73,18 @@ func (sc *Scanner) Deref(rec *Record) {
 		pk.Vals = append(pk.Vals, indexVals[slices.Index(index, col)])
 	}
 	ok, err := dbGet(sc.tx, tdef, &pk)
-	assert(ok && err == nil) // если не нашли то индекс разъехался с данными, пиздец
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("index points to a missing row") // индекс разъехался с данными, пиздец
+	}
 	*rec = pk
+	return nil
 }
 
 func (tx *DBTX) Scan(table string, req *Scanner) error {
-	tdef := getTableDef(tx, table)
+	tdef := GetTableDef(tx, table)
 	if tdef == nil {
 		return fmt.Errorf("table not found: %s", table)
 	}
@@ -91,16 +98,13 @@ func dbScan(tx *DBTX, tdef *TableDef, req *Scanner) error {
 	if !forward && !backward {
 		return errors.New("bad range")
 	}
-	if !slices.Equal(req.Key1.Cols, req.Key2.Cols) {
-		return errors.New("bad range: Key1 and Key2 must have the same columns")
-	}
-
-	// первый индекс, который начинается с колонок ключа
-	startsWithKey := func(index []string) bool {
-		cols := req.Key1.Cols
+	// первый индекс, который начинается с колонок обоих ключей
+	startsWith := func(index []string, cols []string) bool {
 		return len(index) >= len(cols) && slices.Equal(index[:len(cols)], cols)
 	}
-	req.index = slices.IndexFunc(tdef.Indexes, startsWithKey)
+	req.index = slices.IndexFunc(tdef.Indexes, func(index []string) bool {
+		return startsWith(index, req.Key1.Cols) && startsWith(index, req.Key2.Cols)
+	})
 	if req.index < 0 {
 		return errors.New("no index")
 	}
