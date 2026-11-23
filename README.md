@@ -6,15 +6,16 @@
 - хранит данные в B+tree на диске, copy-on-write, старая версия дерева никогда не перезаписывается
 - переживает вырубание света, запись в две фазы через fsync, после сбоя база всегда целая
 - переиспользует освобожденные страницы через free list, файл не пухнет бесконечно
-- таблицы со схемой, типы int64 и string, составной primary key
-- вторичные индексы, обновляются вместе со строкой
+- таблицы со схемой, целые (bigint/int) и строки (text/varchar), составной primary key
+- вторичные индексы, обновляются вместе со строкой, можно добавить в уже заполненную таблицу
 - range запросы по любому индексу, вперед и назад, по неполному ключу тоже
 - транзакции, либо все либо ничего
 - параллельные транзакции, читатели работают со снимком и никого не блокируют,
   писатели ловят конфликты и повторяют
-- свой sql, create table / select / insert / upsert / update / delete
-  с выражениями, фильтрами, limit и offset
-- консоль, можно руками а можно скормить файл со скриптом
+- sql как в postgres (его кусок), create table / create index / select / insert / update / delete,
+  where, order by, limit/offset, on conflict do nothing / do update, begin/commit/rollback
+- индекс под where выбирается сам
+- консоль как psql, можно руками а можно скормить файл со скриптом
 
 ```sh
 go test ./...
@@ -22,9 +23,17 @@ go run ./cmd/gitdb my.db
 ```
 
 ```
-gitdb> create table books (id int64, title string, year int64, index (year), primary key (id));
-gitdb> insert into books (id, title, year) values (1, 'SICP', 1985), (2, 'DDIA', 2017);
-gitdb> select * from books index by year > 1990;
+gitdb=> CREATE TABLE books (id bigint PRIMARY KEY, title text, year int);
+CREATE TABLE
+gitdb=> CREATE INDEX ON books (year);
+CREATE INDEX
+gitdb=> INSERT INTO books VALUES (1, 'SICP', 1985), (2, 'DDIA', 2017);
+INSERT 0 2
+gitdb=> SELECT * FROM books WHERE year > 1990;
+ id | title | year
+----+-------+------
+  2 | DDIA  | 2017
+(1 row)
 ```
 
 слои, каждый знает только про нижние
@@ -49,11 +58,12 @@ git для бд, главная фишка, все на copy-on-write (стар�
 - [ ] большие значения вне ноды (overflow страницы), убрать лимиты 1000/3000 байт
 
 запросы
-- [ ] order by, group by, count/sum/min/max
+- [ ] group by, count/sum/min/max
 - [ ] null
-- [ ] drop table, alter table
+- [ ] drop table, alter table, drop index
 - [ ] join хотя бы самый тупой
-- [ ] чтобы индекс выбирался сам по filter, без INDEX BY
+- [ ] in, between, like
+- [ ] order by через индекс, сейчас всегда сортирует в памяти
 
 остальное
 - [ ] тесты на падение, kill -9 посреди записи и проверить что база жива

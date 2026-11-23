@@ -1,11 +1,13 @@
-// консоль для базы
+// консоль для базы, косит под psql
 //
 //	go run ./cmd/gitdb my.db
-//	gitdb> create table books (id int64, title string, year int64, index (year), primary key (id));
-//	gitdb> insert into books (id, title, year) values (1, 'SICP', 1985), (2, 'DDIA', 2017);
-//	gitdb> select * from books index by year > 1990;
+//	gitdb=> CREATE TABLE books (id bigint PRIMARY KEY, title text, year int);
+//	gitdb=> CREATE INDEX ON books (year);
+//	gitdb=> INSERT INTO books VALUES (1, 'SICP', 1985), (2, 'DDIA', 2017);
+//	gitdb=> SELECT * FROM books WHERE year > 1990;
 //
 // запрос заканчивается на ;, можно писать в несколько строк
+// BEGIN ... COMMIT работает, \q выход
 // можно и скормить файл, gitdb my.db < script.sql
 package main
 
@@ -14,7 +16,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"text/tabwriter"
+	"unicode/utf8"
 
 	"GitDB/ql"
 	"GitDB/table"
@@ -31,6 +33,8 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+	session := ql.NewSession(db)
+	defer session.Close() // незакоммиченное при выходе откатывается
 
 	interactive := isTerminal(os.Stdin) // из файла приглашение не печатаем
 	input := bufio.NewScanner(os.Stdin)
@@ -39,49 +43,124 @@ func main() {
 		if !interactive {
 			return
 		}
-		if buf.Len() == 0 {
-			fmt.Print("gitdb> ")
-		} else {
-			fmt.Print("   ... ")
+		// как в psql, * значит открыта транзакция, - значит запрос не дописан
+		mark := "="
+		if buf.Len() > 0 {
+			mark = "-"
 		}
+		if session.InTransaction() {
+			mark += "*"
+		}
+		fmt.Printf("gitdb%s> ", mark)
 	}
 	for prompt(); input.Scan(); prompt() {
-		buf.WriteString(input.Text())
+		line := input.Text()
+		if buf.Len() == 0 && strings.TrimSpace(line) == `\q` {
+			return
+		}
+		buf.WriteString(line)
 		buf.WriteByte('\n')
-		if !strings.HasSuffix(strings.TrimSpace(buf.String()), ";") {
-			continue // запрос еще не дописан
-		}
-		sql := buf.String()
+		stmts, rest := splitStatements(buf.String())
 		buf.Reset()
-		res, err := ql.Exec(db, sql)
-		if err != nil {
-			fmt.Println("error:", err)
-			continue
+		buf.WriteString(rest)
+		for _, sql := range stmts {
+			res, err := session.Exec(sql)
+			if err != nil {
+				fmt.Println("ERROR: ", err)
+				continue
+			}
+			printResult(res)
 		}
-		printResult(res, sql)
 	}
 }
 
-func printResult(res *ql.QLResult, sql string) {
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(sql)), "select") {
-		fmt.Printf("ok, %d row(s) affected\n", res.Affected)
+// режем по ; но не внутри 'строк', "имен" и -- комментов
+// rest это недописанный хвост
+func splitStatements(text string) (stmts []string, rest string) {
+	start := 0
+	var quote byte
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		switch {
+		case quote != 0:
+			if ch == quote {
+				quote = 0 // '' внутри строки это две кавычки подряд, закрылась и открылась, сработает само
+			}
+		case ch == '\'' || ch == '"':
+			quote = ch
+		case ch == '-' && i+1 < len(text) && text[i+1] == '-':
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case ch == ';':
+			if sql := text[start : i+1]; strings.Trim(sql, " \t\r\n;") != "" {
+				stmts = append(stmts, sql)
+			}
+			start = i + 1
+		}
+	}
+	rest = text[start:]
+	if strings.TrimSpace(rest) == "" {
+		rest = ""
+	}
+	return stmts, rest
+}
+
+// select печатаем табличкой как psql, остальное просто тегом (INSERT 0 2)
+//
+//	 id | title | year
+//	----+-------+------
+//	  2 | DDIA  | 2017
+//	(1 row)
+func printResult(res *ql.QLResult) {
+	if res.Names == nil {
+		fmt.Println(res.Tag)
 		return
 	}
-	out := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(out, strings.Join(res.Names, "\t"))
-	for _, row := range res.Rows {
-		cells := make([]string, len(row))
+	cells := make([][]string, len(res.Rows))
+	widths := make([]int, len(res.Names))
+	isNumber := make([]bool, len(res.Names))
+	for i, name := range res.Names {
+		widths[i] = utf8.RuneCountInString(name)
+	}
+	for r, row := range res.Rows {
 		for i, val := range row {
-			if val.Type == table.TYPE_BYTES {
-				cells[i] = string(val.Str)
+			text := string(val.Str)
+			if val.Type == table.TYPE_INT64 {
+				text = fmt.Sprint(val.I64)
+				isNumber[i] = true
+			}
+			cells[r] = append(cells[r], text)
+			widths[i] = max(widths[i], utf8.RuneCountInString(text))
+		}
+	}
+
+	var header, line []string
+	for i, name := range res.Names {
+		gap := widths[i] - utf8.RuneCountInString(name) // заголовок по центру
+		header = append(header, strings.Repeat(" ", gap/2)+name+strings.Repeat(" ", gap-gap/2))
+		line = append(line, strings.Repeat("-", widths[i]+2))
+	}
+	fmt.Println(strings.TrimRight(" "+strings.Join(header, " | "), " "))
+	fmt.Println(strings.Join(line, "+"))
+	for _, row := range cells {
+		var out []string
+		for i, text := range row {
+			gap := strings.Repeat(" ", widths[i]-utf8.RuneCountInString(text))
+			if isNumber[i] {
+				out = append(out, gap+text) // числа вправо
 			} else {
-				cells[i] = fmt.Sprint(val.I64)
+				out = append(out, text+gap)
 			}
 		}
-		fmt.Fprintln(out, strings.Join(cells, "\t"))
+		fmt.Println(strings.TrimRight(" "+strings.Join(out, " | "), " "))
 	}
-	out.Flush()
-	fmt.Printf("(%d row(s))\n", len(res.Rows))
+	if len(cells) == 1 {
+		fmt.Println("(1 row)")
+	} else {
+		fmt.Printf("(%d rows)\n", len(cells))
+	}
+	fmt.Println()
 }
 
 func isTerminal(f *os.File) bool {

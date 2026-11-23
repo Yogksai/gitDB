@@ -34,6 +34,8 @@ const (
 	QL_MUL = 22
 	QL_DIV = 23
 	QL_MOD = 24
+	// строки
+	QL_CONCAT = 25 // ||
 	// логика
 	QL_AND = 30
 	QL_OR  = 31
@@ -41,7 +43,7 @@ const (
 	QL_NOT = 50
 	QL_NEG = 51
 	// всякое
-	QL_SYM  = 100 // имя колонки
+	QL_SYM  = 100 // имя колонки, может быть с таблицей users.name
 	QL_TUP  = 101 // (a, b)
 	QL_STAR = 102 // select *
 )
@@ -49,7 +51,7 @@ const (
 var opNames = map[uint32]string{
 	QL_CMP_GE: ">=", QL_CMP_GT: ">", QL_CMP_LT: "<", QL_CMP_LE: "<=",
 	QL_CMP_EQ: "=", QL_CMP_NE: "!=", QL_ADD: "+", QL_SUB: "-", QL_MUL: "*",
-	QL_DIV: "/", QL_MOD: "%", QL_AND: "and", QL_OR: "or", QL_NOT: "not",
+	QL_DIV: "/", QL_MOD: "%", QL_CONCAT: "||", QL_AND: "and", QL_OR: "or", QL_NOT: "not",
 	QL_NEG: "-", QL_TUP: "tuple",
 }
 

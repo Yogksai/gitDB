@@ -179,3 +179,27 @@ func TestSecondaryIndex(t *testing.T) {
 		t.Fatal("name в (b, e):", got)
 	}
 }
+
+// индекс на таблицу где уже есть строки, старые строки должны попасть в индекс
+func TestIndexNewBackfill(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	if err := db.TableNew(usersDef()); err != nil {
+		t.Fatal(err)
+	}
+	db.Insert("users", user(1, "alice", 30))
+	db.Insert("users", user(2, "bob", 25))
+	if err := db.IndexNew("users", []string{"age"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.IndexNew("users", []string{"age"}); err == nil {
+		t.Fatal("один и тот же индекс создался два раза")
+	}
+	db.Insert("users", user(3, "carol", 27)) // новая строка, индекс уже живой
+
+	age := func(n int64) Record { return *(&Record{}).AddInt64("age", n) }
+	sc := &Scanner{Cmp1: btree.CMP_GE, Key1: age(0), Cmp2: btree.CMP_LE, Key2: age(100)}
+	if got := fmt.Sprint(scanIDs(t, db, "users", sc)); got != "[2 3 1]" {
+		t.Fatal("по age:", got)
+	}
+}

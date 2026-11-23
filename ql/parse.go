@@ -8,57 +8,79 @@ import (
 	"strconv"
 	"strings"
 
-	"GitDB/btree"
 	"GitDB/table"
 )
 
-// Язык запросов, похож на sql но проще
+// SQL как в postgres, не весь конечно, я не ебанутый, только кусок который реально нужен
 //
-//	create table t (a int64, b string, index (b), primary key (a));
-//	select a, b * 2 as x from t index by a > 1 and a < 5 filter b != 'x' limit 10;
-//	insert into t (a, b) values (1, 'x'), (2, 'y');
-//	upsert into t (a, b) values (1, 'z');
-//	update t set b = 'q' index by a = 1;
-//	delete from t filter b = 'q';
+//	CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL, age int);
+//	CREATE INDEX ON users (age);
+//	INSERT INTO users (id, name, age) VALUES (1, 'alice', 30), (2, 'bob', 25);
+//	INSERT INTO users VALUES (1, 'alice', 31) ON CONFLICT (id) DO UPDATE SET age = EXCLUDED.age;
+//	SELECT name, age * 2 AS double FROM users WHERE age > 20 ORDER BY age DESC LIMIT 10 OFFSET 5;
+//	UPDATE users SET age = age + 1 WHERE id = 1;
+//	DELETE FROM users WHERE age < 18;
+//	BEGIN; ... COMMIT; / ROLLBACK;
 //
-// INDEX BY это диапазон по индексу (идет в Scanner), FILTER проверяется на каждой строке
-// где индекс а где фильтр решает юзер, оптимизатора нет и не будет
+// индекс по WHERE выбирается сам (см planScan), руками ничего указывать не надо
+// чего нет, NULL, join, group by, подзапросы, функции
 
-type QLScan struct {
-	Table  string
-	Key1   QLNode // INDEX BY первое сравнение
-	Key2   QLNode // и второе, если есть
-	Filter QLNode
-	Offset int64
-	Limit  int64
+type QLOrder struct {
+	Expr QLNode
+	Desc bool
 }
 
 type QLSelect struct {
-	QLScan
-	Names  []string // имена колонок результата (expr AS name)
-	Output []QLNode
+	Table   string // пусто если без FROM, тогда одна строка (select 1 + 1)
+	Names   []string
+	Output  []QLNode
+	Where   QLNode
+	OrderBy []QLOrder
+	Offset  int64
+	Limit   int64
 }
 
 type QLUpdate struct {
-	QLScan
+	Table  string
 	Names  []string
 	Values []QLNode
+	Where  QLNode
 }
 
 type QLDelete struct {
-	QLScan
+	Table string
+	Where QLNode
 }
 
+const (
+	CONFLICT_ERROR   = 0 // как обычно, дубликат ключа это ошибка
+	CONFLICT_NOTHING = 1 // ON CONFLICT DO NOTHING
+	CONFLICT_UPDATE  = 2 // ON CONFLICT (...) DO UPDATE SET ...
+)
+
 type QLInsert struct {
-	Table  string
-	Mode   int // btree.MODE_INSERT_ONLY или MODE_UPSERT
-	Names  []string
-	Values [][]QLNode // строка на каждую скобку после VALUES
+	Table      string
+	Names      []string   // nil значит все колонки по порядку
+	Values     [][]QLNode // строка на каждую скобку после VALUES
+	OnConflict int
+	// для DO UPDATE, тут EXCLUDED.col это то что пытались вставить
+	ConflictCols []string
+	SetNames     []string
+	SetValues    []QLNode
 }
 
 type QLCreateTable struct {
 	Def table.TableDef
 }
+
+type QLCreateIndex struct {
+	Table string
+	Cols  []string
+}
+
+type QLBegin struct{}
+type QLCommit struct{}
+type QLRollback struct{}
 
 // Парсер рекурсивным спуском, на каждое правило грамматики своя функция
 // ошибка летит паникой и ловится в ParseStmt, иначе каждая функция возвращала бы err, заебешься
@@ -72,7 +94,8 @@ type parseError struct{ msg string }
 
 func fail(p *Parser, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	panic(&parseError{fmt.Sprintf("parse error at %d: %s", p.pos, msg)})
+	near := string(p.input[p.pos:min(p.pos+20, len(p.input))])
+	panic(&parseError{fmt.Sprintf("syntax error at position %d near %q: %s", p.pos, near, msg)})
 }
 
 func ParseStmt(sql string) (stmt any, err error) {
@@ -87,10 +110,10 @@ func ParseStmt(sql string) (stmt any, err error) {
 		}
 	}()
 	stmt = parseStatement(p)
-	parseKeyword(p, ";") // ; в конце по желанию
+	parseKeyword(p, ";")
 	skipSpace(p)
 	if p.pos < len(p.input) {
-		fail(p, "unexpected trailing input")
+		fail(p, "unexpected input after the statement")
 	}
 	return stmt, nil
 }
@@ -99,16 +122,30 @@ func parseStatement(p *Parser) any {
 	switch {
 	case parseKeyword(p, "create", "table"):
 		return parseCreateTable(p)
+	case parseKeyword(p, "create", "index"):
+		return parseCreateIndex(p)
+	case parseKeyword(p, "create", "unique", "index"):
+		fail(p, "UNIQUE indexes are not supported")
 	case parseKeyword(p, "select"):
 		return parseSelect(p)
 	case parseKeyword(p, "insert", "into"):
-		return parseInsert(p, btree.MODE_INSERT_ONLY)
-	case parseKeyword(p, "upsert", "into"):
-		return parseInsert(p, btree.MODE_UPSERT)
+		return parseInsert(p)
 	case parseKeyword(p, "update"):
 		return parseUpdate(p)
 	case parseKeyword(p, "delete", "from"):
 		return parseDelete(p)
+	case parseKeyword(p, "begin"), parseKeyword(p, "start", "transaction"):
+		parseKeyword(p, "transaction")
+		parseKeyword(p, "work")
+		return &QLBegin{}
+	case parseKeyword(p, "commit"), parseKeyword(p, "end"):
+		parseKeyword(p, "transaction")
+		parseKeyword(p, "work")
+		return &QLCommit{}
+	case parseKeyword(p, "rollback"), parseKeyword(p, "abort"):
+		parseKeyword(p, "transaction")
+		parseKeyword(p, "work")
+		return &QLRollback{}
 	}
 	fail(p, "unknown statement")
 	return nil
@@ -116,18 +153,28 @@ func parseStatement(p *Parser) any {
 
 // лексика, отдельного токенайзера нет, читаем прямо из строки
 
+// пробелы и комменты -- до конца строки
 func skipSpace(p *Parser) {
-	for p.pos < len(p.input) && strings.IndexByte(" \t\r\n", p.input[p.pos]) >= 0 {
-		p.pos++
+	for p.pos < len(p.input) {
+		switch {
+		case strings.IndexByte(" \t\r\n", p.input[p.pos]) >= 0:
+			p.pos++
+		case p.pos+1 < len(p.input) && p.input[p.pos] == '-' && p.input[p.pos+1] == '-':
+			for p.pos < len(p.input) && p.input[p.pos] != '\n' {
+				p.pos++
+			}
+		default:
+			return
+		}
 	}
 }
 
 func isNameStart(ch byte) bool {
-	return ch == '_' || ch == '@' || ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z')
+	return ch == '_' || ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z')
 }
 
 func isNameChar(ch byte) bool {
-	return isNameStart(ch) || ('0' <= ch && ch <= '9')
+	return isNameStart(ch) || ('0' <= ch && ch <= '9') || ch == '$'
 }
 
 // съесть слова подряд (регистр не важен), если хоть одно не совпало откатываемся
@@ -156,14 +203,38 @@ func expect(p *Parser, word string, msg string) {
 	}
 }
 
+// эти слова нельзя использовать как имена без кавычек
 var reserved = []string{
-	"select", "from", "index", "by", "filter", "limit", "and", "or", "not",
-	"as", "insert", "upsert", "into", "values", "update", "set", "delete",
-	"create", "table", "primary", "key",
+	"all", "and", "as", "asc", "by", "create", "delete", "desc", "do", "false",
+	"from", "index", "insert", "into", "limit", "not", "null", "offset", "on",
+	"or", "order", "primary", "select", "set", "table", "true", "update",
+	"values", "where", "conflict", "begin", "commit", "rollback",
 }
 
-func parseName(p *Parser) (string, bool) {
+// имя как в postgres, без кавычек приводится к нижнему регистру (Users это users),
+// в "двойных кавычках" остается как есть и может быть хоть зарезервированным словом
+func parseIdent(p *Parser) (string, bool) {
 	skipSpace(p)
+	if p.pos < len(p.input) && p.input[p.pos] == '"' {
+		var out []byte
+		for i := p.pos + 1; i < len(p.input); i++ {
+			if p.input[i] != '"' {
+				out = append(out, p.input[i])
+				continue
+			}
+			if i+1 < len(p.input) && p.input[i+1] == '"' { // "" внутри это одна кавычка
+				out = append(out, '"')
+				i++
+				continue
+			}
+			if len(out) == 0 {
+				fail(p, "empty quoted identifier")
+			}
+			p.pos = i + 1
+			return string(out), true
+		}
+		fail(p, "unterminated quoted identifier")
+	}
 	end := p.pos
 	if end >= len(p.input) || !isNameStart(p.input[end]) {
 		return "", false
@@ -171,18 +242,18 @@ func parseName(p *Parser) (string, bool) {
 	for end < len(p.input) && isNameChar(p.input[end]) {
 		end++
 	}
-	name := string(p.input[p.pos:end])
-	if slices.Contains(reserved, strings.ToLower(name)) {
+	name := strings.ToLower(string(p.input[p.pos:end]))
+	if slices.Contains(reserved, name) {
 		return "", false
 	}
 	p.pos = end
 	return name, true
 }
 
-func mustName(p *Parser) string {
-	name, ok := parseName(p)
+func mustIdent(p *Parser) string {
+	name, ok := parseIdent(p)
 	if !ok {
-		fail(p, "expect name")
+		fail(p, "expected a name")
 	}
 	return name
 }
@@ -199,7 +270,7 @@ func parseNumber(p *Parser) (int64, bool) {
 	}
 	num, err := strconv.ParseInt(string(p.input[p.pos:end]), 10, 64)
 	if err != nil {
-		fail(p, "bad number")
+		fail(p, "integer out of range")
 	}
 	p.pos = end
 	return num, true
@@ -208,57 +279,50 @@ func parseNumber(p *Parser) (int64, bool) {
 func mustNumber(p *Parser) int64 {
 	num, ok := parseNumber(p)
 	if !ok {
-		fail(p, "expect number")
+		fail(p, "expected a number")
 	}
 	return num
 }
 
-// строка в ” или "", внутри \n \t и \что_угодно
+// строки только в 'одинарных', кавычка внутри пишется двумя ” как в postgres
+// бэкслеш это просто бэкслеш
 func parseString(p *Parser) ([]byte, bool) {
 	skipSpace(p)
-	if p.pos >= len(p.input) || (p.input[p.pos] != '\'' && p.input[p.pos] != '"') {
+	if p.pos >= len(p.input) || p.input[p.pos] != '\'' {
 		return nil, false
 	}
-	quote := p.input[p.pos]
-	var out []byte
+	out := []byte{}
 	for i := p.pos + 1; i < len(p.input); i++ {
-		ch := p.input[i]
-		switch {
-		case ch == quote:
-			p.pos = i + 1
-			return out, true
-		case ch == '\\' && i+1 < len(p.input):
-			i++
-			switch p.input[i] {
-			case 'n':
-				out = append(out, '\n')
-			case 't':
-				out = append(out, '\t')
-			default:
-				out = append(out, p.input[i])
-			}
-		default:
-			out = append(out, ch)
+		if p.input[i] != '\'' {
+			out = append(out, p.input[i])
+			continue
 		}
+		if i+1 < len(p.input) && p.input[i+1] == '\'' {
+			out = append(out, '\'')
+			i++
+			continue
+		}
+		p.pos = i + 1
+		return out, true
 	}
-	fail(p, "unterminated string")
+	fail(p, "unterminated quoted string")
 	return nil, false
 }
 
 // (a, b, c)
-func parseNameList(p *Parser) []string {
-	expect(p, "(", "expect (")
-	names := []string{mustName(p)}
+func parseIdentList(p *Parser) []string {
+	expect(p, "(", "expected (")
+	names := []string{mustIdent(p)}
 	for parseKeyword(p, ",") {
-		names = append(names, mustName(p))
+		names = append(names, mustIdent(p))
 	}
-	expect(p, ")", "expect )")
+	expect(p, ")", "expected )")
 	return names
 }
 
-// Выражения, от слабого приоритета к сильному
+// Выражения, от слабого приоритета к сильному, как в postgres
 //
-//	or < and < not < сравнения < + - < * / % < унарный минус < атом
+//	or < and < not < сравнения < || < + - < * / % < унарный минус < атом
 //
 // каждый уровень зовет следующий, так приоритет получается сам собой
 
@@ -284,7 +348,7 @@ func parseBinopChain(p *Parser, next func(*Parser) QLNode, ops []string, codes [
 	}
 }
 
-func parseOr(p *Parser) QLNode {
+func parseExpr(p *Parser) QLNode {
 	return parseBinopChain(p, parseAnd, []string{"or"}, []uint32{QL_OR})
 }
 
@@ -302,15 +366,19 @@ func parseNot(p *Parser) QLNode {
 // сравнение не цепочка, a < b < c не бывает
 // длинные операторы раньше коротких, а то от >= съестся только >
 func parseCmp(p *Parser) QLNode {
-	left := parseAdd(p)
+	left := parseConcat(p)
 	ops := []string{">=", "<=", "!=", "<>", "=", "<", ">"}
 	codes := []uint32{QL_CMP_GE, QL_CMP_LE, QL_CMP_NE, QL_CMP_NE, QL_CMP_EQ, QL_CMP_LT, QL_CMP_GT}
 	for i, op := range ops {
 		if parseKeyword(p, op) {
-			return binop(codes[i], left, parseAdd(p))
+			return binop(codes[i], left, parseConcat(p))
 		}
 	}
 	return left
+}
+
+func parseConcat(p *Parser) QLNode {
+	return parseBinopChain(p, parseAdd, []string{"||"}, []uint32{QL_CONCAT})
 }
 
 func parseAdd(p *Parser) QLNode {
@@ -325,22 +393,23 @@ func parseUnary(p *Parser) QLNode {
 	if parseKeyword(p, "-") {
 		return QLNode{Value: table.Value{Type: QL_NEG}, Kids: []QLNode{parseUnary(p)}}
 	}
+	parseKeyword(p, "+") // унарный плюс ничего не делает
 	return parseAtom(p)
 }
 
-// (выражение), (кортеж, из, нескольких), число, строка, колонка
+// (выражение), (кортеж, из, нескольких), число, строка, true/false, колонка или таблица.колонка
 func parseAtom(p *Parser) QLNode {
 	if parseKeyword(p, "(") {
-		first := parseOr(p)
+		first := parseExpr(p)
 		if !parseKeyword(p, ",") {
-			expect(p, ")", "expect )")
+			expect(p, ")", "expected )")
 			return first
 		}
-		tuple := QLNode{Value: table.Value{Type: QL_TUP}, Kids: []QLNode{first, parseOr(p)}}
+		tuple := QLNode{Value: table.Value{Type: QL_TUP}, Kids: []QLNode{first, parseExpr(p)}}
 		for parseKeyword(p, ",") {
-			tuple.Kids = append(tuple.Kids, parseOr(p))
+			tuple.Kids = append(tuple.Kids, parseExpr(p))
 		}
-		expect(p, ")", "expect )")
+		expect(p, ")", "expected )")
 		return tuple
 	}
 	if num, ok := parseNumber(p); ok {
@@ -349,177 +418,269 @@ func parseAtom(p *Parser) QLNode {
 	if str, ok := parseString(p); ok {
 		return QLNode{Value: table.Value{Type: QL_STR, Str: str}}
 	}
-	if name, ok := parseName(p); ok {
+	// булевых в таблицах нет, true это 1 а false это 0
+	if parseKeyword(p, "true") {
+		return QLNode{Value: table.Value{Type: QL_I64, I64: 1}}
+	}
+	if parseKeyword(p, "false") {
+		return QLNode{Value: table.Value{Type: QL_I64, I64: 0}}
+	}
+	if parseKeyword(p, "null") {
+		fail(p, "NULL is not supported")
+	}
+	if name, ok := parseIdent(p); ok {
+		if parseKeyword(p, ".") {
+			name += "." + mustIdent(p)
+		}
 		return QLNode{Value: table.Value{Type: QL_SYM, Str: []byte(name)}}
 	}
-	fail(p, "expect expression")
+	fail(p, "expected an expression")
 	return QLNode{}
 }
 
 // Операторы
 
-// колонки, index (...) и primary key (...) в любом порядке, запятая в конце можно
-// pk переставляем в начало, таблица так хочет
+// CREATE TABLE t (
+//
+//	id bigint PRIMARY KEY,
+//	name text NOT NULL,
+//	PRIMARY KEY (a, b) -- или так, в конце
+//
+// )
+//
+// pk переставляем в начало, таблица хранит его первыми колонками
 func parseCreateTable(p *Parser) *QLCreateTable {
 	stmt := &QLCreateTable{}
-	stmt.Def.Name = mustName(p)
-	expect(p, "(", "expect (")
+	stmt.Def.Name = mustIdent(p)
+	expect(p, "(", "expected (")
 	var cols []string
 	var types []uint32
 	var pkey []string
-	var indexes [][]string
-	for !parseKeyword(p, ")") {
-		switch {
-		case parseKeyword(p, "primary", "key"):
-			if pkey != nil {
-				fail(p, "duplicated primary key")
-			}
-			pkey = parseNameList(p)
-		case parseKeyword(p, "index"):
-			indexes = append(indexes, parseNameList(p))
-		default:
-			cols = append(cols, mustName(p))
-			switch typ := strings.ToLower(mustName(p)); typ {
-			case "int64", "int":
-				types = append(types, table.TYPE_INT64)
-			case "bytes", "string":
-				types = append(types, table.TYPE_BYTES)
-			default:
-				fail(p, "unknown type: %s", typ)
+	setPkey := func(names []string) {
+		if pkey != nil {
+			fail(p, "multiple primary keys are not allowed")
+		}
+		pkey = names
+	}
+	for {
+		if parseKeyword(p, "primary", "key") {
+			setPkey(parseIdentList(p))
+		} else {
+			name := mustIdent(p)
+			cols = append(cols, name)
+			types = append(types, parseType(p))
+			for {
+				if parseKeyword(p, "primary", "key") {
+					setPkey([]string{name})
+				} else if parseKeyword(p, "not", "null") {
+					// и так все not null, NULL у нас нет
+				} else {
+					break
+				}
 			}
 		}
-		if !parseKeyword(p, ",") {
-			expect(p, ")", "expect , or )")
+		if parseKeyword(p, ")") {
 			break
 		}
+		expect(p, ",", "expected , or )")
 	}
 	if pkey == nil {
-		fail(p, "missing primary key")
+		fail(p, "a primary key is required")
 	}
 	for i, col := range pkey {
 		j := slices.Index(cols, col)
 		if j < 0 {
-			fail(p, "unknown primary key column: %s", col)
+			fail(p, "column %q named in key does not exist", col)
 		}
 		cols[i], cols[j] = cols[j], cols[i]
 		types[i], types[j] = types[j], types[i]
 	}
 	stmt.Def.Cols, stmt.Def.Types = cols, types
-	stmt.Def.Indexes = append([][]string{pkey}, indexes...)
+	stmt.Def.Indexes = [][]string{pkey}
+	return stmt
+}
+
+// у нас всего два типа, все целые это int64, все строки это bytes
+func parseType(p *Parser) uint32 {
+	switch {
+	case parseKeyword(p, "bigint"), parseKeyword(p, "integer"), parseKeyword(p, "int"),
+		parseKeyword(p, "smallint"), parseKeyword(p, "int8"), parseKeyword(p, "int4"), parseKeyword(p, "int2"):
+		return table.TYPE_INT64
+	case parseKeyword(p, "text"), parseKeyword(p, "bytea"):
+		return table.TYPE_BYTES
+	case parseKeyword(p, "varchar"), parseKeyword(p, "character", "varying"), parseKeyword(p, "char"):
+		if parseKeyword(p, "(") { // длину съедаем и забиваем на нее
+			mustNumber(p)
+			expect(p, ")", "expected )")
+		}
+		return table.TYPE_BYTES
+	}
+	fail(p, "unknown type")
+	return 0
+}
+
+// CREATE INDEX [имя] ON t (cols), имя можно но мы его не храним
+func parseCreateIndex(p *Parser) *QLCreateIndex {
+	if !parseKeyword(p, "on") {
+		mustIdent(p)
+		expect(p, "on", "expected ON")
+	}
+	stmt := &QLCreateIndex{Table: mustIdent(p)}
+	stmt.Cols = parseIdentList(p)
 	return stmt
 }
 
 func parseSelect(p *Parser) *QLSelect {
-	stmt := &QLSelect{}
-	parseSelectExpr(p, stmt)
+	stmt := &QLSelect{Offset: 0, Limit: math.MaxInt64}
+	parseSelectItem(p, stmt)
 	for parseKeyword(p, ",") {
-		parseSelectExpr(p, stmt)
+		parseSelectItem(p, stmt)
 	}
-	expect(p, "from", "expect `FROM` table")
-	stmt.Table = mustName(p)
-	parseScan(p, &stmt.QLScan)
+	if parseKeyword(p, "from") {
+		stmt.Table = mustIdent(p)
+	}
+	if parseKeyword(p, "where") {
+		stmt.Where = parseExpr(p)
+	}
+	if parseKeyword(p, "order", "by") {
+		for {
+			item := QLOrder{Expr: parseExpr(p)}
+			if parseKeyword(p, "desc") {
+				item.Desc = true
+			} else {
+				parseKeyword(p, "asc")
+			}
+			stmt.OrderBy = append(stmt.OrderBy, item)
+			if !parseKeyword(p, ",") {
+				break
+			}
+		}
+	}
+	parseLimitOffset(p, stmt)
 	return stmt
 }
 
-// без AS имя колонки это просто текст выражения
-func parseSelectExpr(p *Parser, stmt *QLSelect) {
+// имя колонки результата как в postgres
+//   - AS name или просто name после выражения
+//   - иначе имя колонки если это колонка
+//   - иначе ?column?
+func parseSelectItem(p *Parser, stmt *QLSelect) {
 	if parseKeyword(p, "*") {
 		stmt.Names = append(stmt.Names, "*")
 		stmt.Output = append(stmt.Output, QLNode{Value: table.Value{Type: QL_STAR}})
 		return
 	}
-	skipSpace(p)
-	start := p.pos
-	expr := parseOr(p)
-	name := strings.TrimSpace(string(p.input[start:p.pos]))
+	expr := parseExpr(p)
+	name := "?column?"
+	if expr.Type == QL_SYM {
+		name = columnName(string(expr.Str))
+	}
 	if parseKeyword(p, "as") {
-		name = mustName(p)
+		name = mustIdent(p)
+	} else if alias, ok := parseIdent(p); ok {
+		name = alias
 	}
 	stmt.Names = append(stmt.Names, name)
 	stmt.Output = append(stmt.Output, expr)
 }
 
-// INDEX BY ... FILTER ... LIMIT ..., все по желанию
-func parseScan(p *Parser, scan *QLScan) {
-	if parseKeyword(p, "index", "by") {
-		parseIndexBy(p, scan)
+// users.name -> name
+func columnName(name string) string {
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		return name[dot+1:]
 	}
-	if parseKeyword(p, "filter") {
-		scan.Filter = parseOr(p)
-	}
-	scan.Offset, scan.Limit = 0, math.MaxInt64
-	if parseKeyword(p, "limit") {
-		parseLimit(p, scan)
-	}
+	return name
 }
 
-// одно или два сравнения через and, тут and это разделитель а не логика,
-// поэтому парсим с уровня сравнений а не parseOr
-func parseIndexBy(p *Parser, scan *QLScan) {
-	isCmp := func(node QLNode) bool { return QL_CMP_GE <= node.Type && node.Type <= QL_CMP_EQ }
-	scan.Key1 = parseCmp(p)
-	if !isCmp(scan.Key1) {
-		fail(p, "bad `INDEX BY`: expect a comparison")
-	}
-	if parseKeyword(p, "and") {
-		scan.Key2 = parseCmp(p)
-		if !isCmp(scan.Key2) {
-			fail(p, "bad `INDEX BY`: expect a comparison")
-		}
-	}
-}
-
-// LIMIT n или LIMIT offset, n как в mysql
-func parseLimit(p *Parser, scan *QLScan) {
-	num := mustNumber(p)
-	if parseKeyword(p, ",") {
-		scan.Offset, scan.Limit = num, mustNumber(p)
-	} else {
-		scan.Limit = num
-	}
-}
-
-func parseInsert(p *Parser, mode int) *QLInsert {
-	stmt := &QLInsert{Mode: mode}
-	stmt.Table = mustName(p)
-	stmt.Names = parseNameList(p)
-	expect(p, "values", "expect VALUES")
+// LIMIT и OFFSET в любом порядке
+func parseLimitOffset(p *Parser, stmt *QLSelect) {
 	for {
-		expect(p, "(", "expect (")
-		row := []QLNode{parseOr(p)}
-		for parseKeyword(p, ",") {
-			row = append(row, parseOr(p))
+		switch {
+		case parseKeyword(p, "limit"):
+			if !parseKeyword(p, "all") {
+				stmt.Limit = mustNumber(p)
+			}
+		case parseKeyword(p, "offset"):
+			stmt.Offset = mustNumber(p)
+			parseKeyword(p, "rows")
+		default:
+			return
 		}
-		expect(p, ")", "expect )")
-		if len(row) != len(stmt.Names) {
-			fail(p, "values do not match columns")
+	}
+}
+
+func parseInsert(p *Parser) *QLInsert {
+	stmt := &QLInsert{Table: mustIdent(p)}
+	skipSpace(p)
+	if p.pos < len(p.input) && p.input[p.pos] == '(' {
+		stmt.Names = parseIdentList(p)
+	}
+	expect(p, "values", "expected VALUES")
+	for {
+		expect(p, "(", "expected (")
+		row := []QLNode{parseExpr(p)}
+		for parseKeyword(p, ",") {
+			row = append(row, parseExpr(p))
+		}
+		expect(p, ")", "expected )")
+		if stmt.Names != nil && len(row) != len(stmt.Names) {
+			fail(p, "VALUES lists must match the column list")
 		}
 		stmt.Values = append(stmt.Values, row)
 		if !parseKeyword(p, ",") {
-			return stmt
+			break
+		}
+	}
+	if parseKeyword(p, "on", "conflict") {
+		skipSpace(p)
+		if p.pos < len(p.input) && p.input[p.pos] == '(' {
+			stmt.ConflictCols = parseIdentList(p)
+		}
+		expect(p, "do", "expected DO")
+		switch {
+		case parseKeyword(p, "nothing"):
+			stmt.OnConflict = CONFLICT_NOTHING
+		case parseKeyword(p, "update", "set"):
+			if stmt.ConflictCols == nil {
+				fail(p, "ON CONFLICT DO UPDATE requires a conflict target, like ON CONFLICT (id)")
+			}
+			stmt.OnConflict = CONFLICT_UPDATE
+			stmt.SetNames, stmt.SetValues = parseSetList(p)
+		default:
+			fail(p, "expected NOTHING or UPDATE")
+		}
+	}
+	return stmt
+}
+
+// a = expr, b = expr
+func parseSetList(p *Parser) ([]string, []QLNode) {
+	var names []string
+	var values []QLNode
+	for {
+		names = append(names, mustIdent(p))
+		expect(p, "=", "expected =")
+		values = append(values, parseExpr(p))
+		if !parseKeyword(p, ",") {
+			return names, values
 		}
 	}
 }
 
 func parseUpdate(p *Parser) *QLUpdate {
-	stmt := &QLUpdate{}
-	stmt.Table = mustName(p)
-	expect(p, "set", "expect SET")
-	for {
-		stmt.Names = append(stmt.Names, mustName(p))
-		expect(p, "=", "expect =")
-		stmt.Values = append(stmt.Values, parseOr(p))
-		if !parseKeyword(p, ",") {
-			break
-		}
+	stmt := &QLUpdate{Table: mustIdent(p)}
+	expect(p, "set", "expected SET")
+	stmt.Names, stmt.Values = parseSetList(p)
+	if parseKeyword(p, "where") {
+		stmt.Where = parseExpr(p)
 	}
-	parseScan(p, &stmt.QLScan)
 	return stmt
 }
 
 func parseDelete(p *Parser) *QLDelete {
-	stmt := &QLDelete{}
-	stmt.Table = mustName(p)
-	parseScan(p, &stmt.QLScan)
+	stmt := &QLDelete{Table: mustIdent(p)}
+	if parseKeyword(p, "where") {
+		stmt.Where = parseExpr(p)
+	}
 	return stmt
 }

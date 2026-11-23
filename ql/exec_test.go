@@ -3,8 +3,10 @@ package ql
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"GitDB/btree"
 	"GitDB/table"
 )
 
@@ -17,103 +19,69 @@ func openTestDB(t *testing.T, path string) *table.DB {
 	return db
 }
 
-func evalSQL(t *testing.T, expr string, env table.Record) (table.Value, error) {
+func mustExec(t *testing.T, db *table.DB, sql string) *QLResult {
 	t.Helper()
-	stmt := mustParse(t, "select "+expr+" from t").(*QLSelect)
-	ctx := evalContext{env: env}
-	eval(&ctx, stmt.Output[0])
-	return ctx.out, ctx.err
+	res, err := Exec(db, sql)
+	if err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return res
 }
 
-func cellString(val table.Value) string {
-	if val.Type == table.TYPE_BYTES {
-		return string(val.Str)
+func rowsString(res *QLResult) string {
+	var out []string
+	for _, row := range res.Rows {
+		var cells []string
+		for _, val := range row {
+			cells = append(cells, cellString(val))
+		}
+		out = append(out, strings.Join(cells, " "))
 	}
-	return fmt.Sprint(val.I64)
+	return "[" + strings.Join(out, ", ") + "]"
 }
 
-func TestEval(t *testing.T) {
-	env := *(&table.Record{}).AddInt64("a", 10).AddStr("s", []byte("hi"))
-	cases := map[string]string{
-		"a + 2 * 3":             "16",
-		"-a % 3":                "-1",
-		"a / 3":                 "3",
-		"s + '!'":               "hi!",
-		"a > 5 and s = 'hi'":    "1",
-		"not (a > 5) or a = 11": "0",
-		"(a, s) > (10, 'ha')":   "1",
-		"(a, s) < (10, 'ha')":   "0",
-		"a != 10":               "0",
-		"0 and (1 / 0)":         "0", // правая часть даже не считается
-	}
-	for expr, want := range cases {
-		val, err := evalSQL(t, expr, env)
-		if err != nil {
-			t.Errorf("%s: %v", expr, err)
-			continue
-		}
-		if got := cellString(val); got != want {
-			t.Errorf("%s = %s а надо %s", expr, got, want)
-		}
-	}
-	for _, expr := range []string{"a / 0", "a + s", "nope", "-s", "(a, s)", "a = 'x'"} {
-		if _, err := evalSQL(t, expr, env); err == nil {
-			t.Errorf("должно было упасть: %s", expr)
-		}
-	}
-}
-
-func TestScanInit(t *testing.T) {
-	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
-	defer db.Close()
+// какой диапазон планировщик вытащил из WHERE
+func TestPlanScan(t *testing.T) {
 	tdef := &table.TableDef{
 		Name: "t", Cols: []string{"a", "b", "v"},
 		Types:   []uint32{table.TYPE_INT64, table.TYPE_INT64, table.TYPE_BYTES},
-		Indexes: [][]string{{"a", "b"}, {"v"}},
+		Indexes: [][]string{{"a", "b"}, {"v", "a", "b"}},
 	}
-	if err := db.TableNew(tdef); err != nil {
-		t.Fatal(err)
-	}
-	for a := int64(1); a <= 3; a++ {
-		for b := int64(1); b <= 2; b++ {
-			rec := (&table.Record{}).AddInt64("a", a).AddInt64("b", b).AddStr("v", []byte(fmt.Sprint("v", a*10+b)))
-			db.Insert("t", *rec)
+	show := func(where string) string {
+		var node QLNode
+		if where != "" {
+			node = mustParse(t, "select 1 from t where "+where).(*QLSelect).Where
 		}
-	}
-	run := func(where string) string {
-		stmt := mustParse(t, "select a from t "+where).(*QLSelect)
-		var sc table.Scanner
-		if err := scanInit(&stmt.QLScan, &sc); err != nil {
-			return "error: " + err.Error()
+		sc := planScan(tdef, node)
+		key := func(rec table.Record) string {
+			var parts []string
+			for i, col := range rec.Cols {
+				parts = append(parts, col+"="+cellString(rec.Vals[i]))
+			}
+			return strings.Join(parts, ",")
 		}
-		var tx table.DBTX
-		db.Begin(&tx)
-		defer db.Abort(&tx)
-		if err := tx.Scan("t", &sc); err != nil {
-			return "error: " + err.Error()
-		}
-		var out []string
-		for ; sc.Valid(); sc.Next() {
-			var rec table.Record
-			sc.Deref(&rec)
-			out = append(out, fmt.Sprintf("%d%d", rec.Get("a").I64, rec.Get("b").I64))
-		}
-		return fmt.Sprint(out)
+		cmp := map[int]string{btree.CMP_GE: ">=", btree.CMP_GT: ">", btree.CMP_LT: "<", btree.CMP_LE: "<="}
+		return fmt.Sprintf("%s(%s) .. %s(%s)", cmp[sc.Cmp1], key(sc.Key1), cmp[sc.Cmp2], key(sc.Key2))
 	}
 	cases := map[string]string{
-		"":                                    "[11 12 21 22 31 32]",
-		"index by a = 2":                      "[21 22]",
-		"index by a > 1":                      "[21 22 31 32]",
-		"index by a <= 2":                     "[22 21 12 11]",
-		"index by a > 1 and a < 3":            "[21 22]",
-		"index by a < 3 and a > 1":            "[22 21]",
-		"index by (a, b) > (1, 1) and a <= 2": "[12 21 22]",
-		"index by v >= 'v22'":                 "[22 31 32]", // по вторичному
-		"index by b = 1":                      "error: no index",
+		"":                       ">=() .. <=()", // вся таблица
+		"a = 2":                  ">=(a=2) .. <=(a=2)",
+		"2 = a":                  ">=(a=2) .. <=(a=2)",
+		"a > 1":                  ">(a=1) .. <=()",
+		"a > 1 and a <= 5":       ">(a=1) .. <=(a=5)",
+		"10 > a":                 ">=() .. <(a=10)", // перевернули
+		"a = 1 and b >= 3":       ">=(a=1,b=3) .. <=(a=1)",
+		"b = 1":                  ">=() .. <=()", // b не первая ни в одном индексе
+		"v = 'x' and a = 1":      ">=(v=x,a=1) .. <=(v=x,a=1)",
+		"a = 1 or a = 2":         ">=() .. <=()", // OR не трогаем
+		"a = 'x'":                ">=() .. <=()", // тип не тот, пусть фильтр ругается
+		"a = b":                  ">=() .. <=()",
+		"a + 0 = 1":              ">=() .. <=()",
+		"a = 1 + 1 and v <> 'q'": ">=(a=2) .. <=(a=2)",
 	}
 	for where, want := range cases {
-		if got := run(where); got != want {
-			t.Errorf("%q вышло %s а надо %s", where, got, want)
+		if got := show(where); got != want {
+			t.Errorf("where %q вышло %s а надо %s", where, got, want)
 		}
 	}
 }
@@ -121,85 +89,169 @@ func TestScanInit(t *testing.T) {
 func TestExecSQL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	db := openTestDB(t, path)
-	exec := func(sql string) *QLResult {
+	query := func(sql string) string {
 		t.Helper()
-		res, err := Exec(db, sql)
-		if err != nil {
-			t.Fatalf("%s: %v", sql, err)
-		}
-		return res
-	}
-	rows := func(sql string) string {
-		t.Helper()
-		var out []string
-		for _, row := range exec(sql).Rows {
-			var cells []string
-			for _, val := range row {
-				cells = append(cells, cellString(val))
-			}
-			out = append(out, fmt.Sprint(cells))
-		}
-		return fmt.Sprint(out)
+		return rowsString(mustExec(t, db, sql))
 	}
 
-	exec(`create table users (
-		name string, id int64, age int64,
-		index (age),
-		primary key (id),
-	)`)
-	res := exec(`insert into users (id, name, age) values
+	if tag := mustExec(t, db, `CREATE TABLE users (
+		name text NOT NULL,
+		id bigint PRIMARY KEY,
+		age int
+	)`).Tag; tag != "CREATE TABLE" {
+		t.Fatal(tag)
+	}
+	res := mustExec(t, db, `INSERT INTO users (id, name, age) VALUES
 		(1, 'alice', 30), (2, 'bob', 25), (3, 'carol', 30), (4, 'dave', 40), (5, 'eve', -1)`)
-	if res.Affected != 5 {
-		t.Fatal("вставилось", res.Affected)
+	if res.Tag != "INSERT 0 5" {
+		t.Fatal(res.Tag)
+	}
+	// индекс на уже заполненную таблицу
+	if tag := mustExec(t, db, "CREATE INDEX users_age ON users (age)").Tag; tag != "CREATE INDEX" {
+		t.Fatal(tag)
 	}
 
 	cases := map[string]string{
-		"select name from users index by id = 2":                          "[[bob]]",
-		"select id, name from users index by id > 3":                      "[[4 dave] [5 eve]]",
-		"select id from users index by id <= 2":                           "[[2] [1]]",
-		"select name from users index by age = 30":                        "[[alice] [carol]]",
-		"select id from users filter age >= 30 and name != 'carol'":       "[[1] [4]]",
-		"select id, age * 2 as dbl from users index by id > 1 limit 1, 2": "[[3 60] [4 80]]",
-		"select * from users index by id = 5":                             "[[5 eve -1]]",
-		"select name + '!' from users index by age < 30 and age > 0":      "[[bob!]]",
+		"select name from users where id = 2":                                "[bob]",
+		"select id, name from users where id > 3":                            "[4 dave, 5 eve]",
+		"select id from users where id <= 2 order by id desc":                "[2, 1]",
+		"select name from users where age = 30":                              "[alice, carol]",
+		"select id from users where age >= 30 and name <> 'carol'":           "[1, 4]",
+		"select id, age * 2 as dbl from users where id > 1 limit 2 offset 1": "[3 60, 4 80]",
+		"select * from users where id = 5":                                   "[5 eve -1]",
+		"select name || '!' from users where age < 30 and age > 0":           "[bob!]",
+		"select name from users order by age desc, name":                     "[dave, alice, carol, bob, eve]",
+		"select name, age from users order by 2 limit 1":                     "[eve -1]",
+		"select 1 + 1":                        "[2]",
+		"select 'a' || 'b' as ab where false": "[]",
 	}
 	for sql, want := range cases {
-		if got := rows(sql); got != want {
+		if got := query(sql); got != want {
 			t.Errorf("%s:\n вышло %s\n надо  %s", sql, got, want)
 		}
 	}
-	if names := exec("select id, age * 2 as dbl from users index by id = 1").Names; fmt.Sprint(names) != "[id dbl]" {
+	if names := mustExec(t, db, "select id, age * 2 as dbl, age + 1 from users where id = 1").Names; fmt.Sprint(names) != "[id dbl ?column?]" {
 		t.Error("имена колонок:", names)
 	}
+	if names := mustExec(t, db, "select * from users where id = 100").Names; fmt.Sprint(names) != "[id name age]" {
+		t.Error("имена для пустого результата:", names)
+	}
 
-	if exec("update users set age = age + 1 filter age = 30").Affected != 2 {
-		t.Fatal("update задел не столько")
+	// дубликат ключа это ошибка, как в postgres
+	if _, err := Exec(db, "insert into users values (1, 'x', 1)"); err == nil || !strings.Contains(err.Error(), "users_pkey") {
+		t.Fatal("дубликат вставился:", err)
 	}
-	if got := rows("select id from users index by age = 31"); got != "[[1] [3]]" {
-		t.Error("после update:", got)
+	if tag := mustExec(t, db, "insert into users values (1, 'x', 1), (6, 'frank', 50) on conflict do nothing").Tag; tag != "INSERT 0 1" {
+		t.Fatal("do nothing:", tag)
 	}
-	if exec("delete from users index by id >= 4").Affected != 2 {
-		t.Fatal("delete задел не столько")
+	mustExec(t, db, "insert into users (id, name, age) values (6, 'frank', 51) on conflict (id) do update set age = excluded.age + age")
+	if got := query("select age from users where id = 6"); got != "[101]" {
+		t.Fatal("do update:", got)
+	}
+	if _, err := Exec(db, "insert into users values (7, 'x', 1) on conflict (name) do nothing"); err == nil {
+		t.Fatal("конфликт не по pk прошел")
+	}
+
+	if tag := mustExec(t, db, "update users set age = age + 1 where age = 30").Tag; tag != "UPDATE 2" {
+		t.Fatal(tag)
+	}
+	if got := query("select id from users where age = 31"); got != "[1, 3]" {
+		t.Error("индекс после update:", got)
+	}
+	if tag := mustExec(t, db, "delete from users where id >= 4").Tag; tag != "DELETE 3" {
+		t.Fatal(tag)
 	}
 
 	// вторая строка кривая, первая тоже не должна остаться
 	if _, err := Exec(db, "insert into users (id, name, age) values (10, 'x', 1), (11, 'y', 'bad')"); err == nil {
 		t.Fatal("строка вместо числа пролезла")
 	}
-	if got := rows("select id from users index by id = 10"); got != "[]" {
+	if got := query("select id from users where id = 10"); got != "[]" {
 		t.Error("половина insert осталась:", got)
 	}
-	if _, err := Exec(db, "update users set id = 9"); err == nil {
-		t.Error("pk поменялся")
-	}
-	if _, err := Exec(db, "select x from nope"); err == nil {
-		t.Error("селект из несуществующей таблицы прошел")
+	for _, sql := range []string{
+		"update users set id = 9",
+		"select x from nope",
+		"select * from users where name", // where по строке, а надо булев
+		"select name from users order by 5",
+		"create index on users (nope)",
+	} {
+		if _, err := Exec(db, sql); err == nil {
+			t.Errorf("прошло а не должно: %s", sql)
+		}
 	}
 	db.Close()
 
 	db = openTestDB(t, path)
 	defer db.Close()
-	if got := rows("select name, age from users"); got != "[[alice 31] [bob 25] [carol 31]]" {
+	if got := query("select name, age from users"); got != "[alice 31, bob 25, carol 31]" {
 		t.Error("после переоткрытия:", got)
 	}
+}
+
+func TestSession(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table kv (k text primary key, v int)")
+
+	session := NewSession(db)
+	run := func(sql string) (string, error) {
+		res, err := session.Exec(sql)
+		if err != nil {
+			return "", err
+		}
+		return res.Tag, nil
+	}
+	mustRun := func(sql string) string {
+		t.Helper()
+		tag, err := run(sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		return tag
+	}
+
+	mustRun("begin")
+	mustRun("insert into kv values ('a', 1)")
+	if got := rowsString(mustExec(t, db, "select k from kv")); got != "[]" {
+		t.Fatal("незакоммиченное видно снаружи:", got)
+	}
+	if tag := mustRun("commit"); tag != "COMMIT" {
+		t.Fatal(tag)
+	}
+	if got := rowsString(mustExec(t, db, "select k from kv")); got != "[a]" {
+		t.Fatal("после commit:", got)
+	}
+
+	mustRun("begin")
+	mustRun("insert into kv values ('b', 2)")
+	mustRun("rollback")
+	if got := rowsString(mustExec(t, db, "select k from kv")); got != "[a]" {
+		t.Fatal("после rollback:", got)
+	}
+
+	// ошибка внутри транзакции ломает ее до конца
+	mustRun("begin")
+	mustRun("insert into kv values ('c', 3)")
+	if _, err := run("insert into kv values ('a', 1)"); err == nil {
+		t.Fatal("дубликат")
+	}
+	if _, err := run("select 1"); err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatal("сломанная транзакция продолжила работать:", err)
+	}
+	if tag := mustRun("commit"); tag != "ROLLBACK" {
+		t.Fatal("commit сломанной транзакции должен откатить, а вышло", tag)
+	}
+	if got := rowsString(mustExec(t, db, "select k from kv")); got != "[a]" {
+		t.Fatal("c из сломанной транзакции осталась:", got)
+	}
+
+	if _, err := run("commit"); err == nil {
+		t.Fatal("commit без begin")
+	}
+	mustRun("begin")
+	if _, err := run("begin"); err == nil {
+		t.Fatal("begin внутри begin")
+	}
+	session.Close()
 }

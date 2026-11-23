@@ -7,22 +7,18 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
 	"GitDB/btree"
 	"GitDB/kv"
 )
 
 type DB struct {
-	Path     string
-	kv       kv.KV
-	tables   map[string]*TableDef // кэш схем, чтобы каждый раз не лезть в @table
-	tablesMu sync.Mutex           // транзакции теперь параллельные, а мапа нет
+	Path string
+	kv   kv.KV
 }
 
 func (db *DB) Open() error {
 	db.kv.Path = db.Path
-	db.tables = map[string]*TableDef{}
 	return db.kv.Open()
 }
 
@@ -88,14 +84,13 @@ var internalTables = map[string]*TableDef{
 	"@table": TDEF_TABLE,
 }
 
+// кэш схем у каждой транзакции свой
+// общий на всю базу врал бы, если параллельно кто то делает CREATE INDEX
 func GetTableDef(tx *DBTX, name string) *TableDef {
 	if tdef, ok := internalTables[name]; ok {
 		return tdef
 	}
-	tx.db.tablesMu.Lock()
-	tdef, ok := tx.db.tables[name]
-	tx.db.tablesMu.Unlock()
-	if ok {
+	if tdef, ok := tx.tables[name]; ok {
 		return tdef
 	}
 	rec := (&Record{}).AddStr("name", []byte(name))
@@ -104,12 +99,10 @@ func GetTableDef(tx *DBTX, name string) *TableDef {
 	if !ok {
 		return nil
 	}
-	tdef = &TableDef{}
+	tdef := &TableDef{}
 	err = json.Unmarshal(rec.Get("def").Str, tdef)
 	assert(err == nil)
-	tx.db.tablesMu.Lock()
-	tx.db.tables[name] = tdef
-	tx.db.tablesMu.Unlock()
+	tx.tables[name] = tdef
 	return tdef
 }
 
@@ -210,24 +203,32 @@ const (
 // для каждого вторичного индекса добавить или снести ключ этой строки
 func indexOp(tx *DBTX, tdef *TableDef, values []Value, op int) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
-		index := tdef.Indexes[i]
-		indexVals := make([]Value, len(index))
-		for j, col := range index {
-			indexVals[j] = values[slices.Index(tdef.Cols, col)]
-		}
-		key := encodeKey(nil, tdef.Prefixes[i], indexVals)
-		var err error
 		switch op {
 		case INDEX_ADD:
-			_, err = tx.kv.Update(&btree.UpdateReq{Key: key, Val: nil, Mode: btree.MODE_UPSERT})
+			if err := indexAdd(tx, tdef, i, values); err != nil {
+				return err
+			}
 		case INDEX_DEL:
-			tx.kv.Del(&btree.DeleteReq{Key: key})
-		}
-		if err != nil {
-			return err
+			tx.kv.Del(&btree.DeleteReq{Key: indexKey(tdef, i, values)})
 		}
 	}
 	return nil
+}
+
+// ключ строки в индексе номер i
+func indexKey(tdef *TableDef, i int, values []Value) []byte {
+	index := tdef.Indexes[i]
+	indexVals := make([]Value, len(index))
+	for j, col := range index {
+		indexVals[j] = values[slices.Index(tdef.Cols, col)]
+	}
+	return encodeKey(nil, tdef.Prefixes[i], indexVals)
+}
+
+func indexAdd(tx *DBTX, tdef *TableDef, i int, values []Value) error {
+	key := indexKey(tdef, i, values)
+	_, err := tx.kv.Update(&btree.UpdateReq{Key: key, Val: nil, Mode: btree.MODE_UPSERT})
+	return err
 }
 
 // префиксы до 100 под служебные таблицы, пользовательские с 100
@@ -294,31 +295,98 @@ func (tx *DBTX) TableNew(tdef *TableDef) error {
 		return fmt.Errorf("table exists: %s", tdef.Name)
 	}
 
-	prefix := uint32(TABLE_PREFIX_MIN)
-	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
-	ok, err = dbGet(tx, TDEF_META, meta)
+	prefix, err := allocPrefixes(tx, len(tdef.Indexes))
 	if err != nil {
 		return err
-	}
-	if ok {
-		prefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
-		assert(prefix > TABLE_PREFIX_MIN)
-	} else {
-		meta.AddStr("val", make([]byte, 4))
 	}
 	for i := range tdef.Indexes {
 		tdef.Prefixes = append(tdef.Prefixes, prefix+uint32(i))
 	}
-	next := prefix + uint32(len(tdef.Indexes))
-	binary.LittleEndian.PutUint32(meta.Get("val").Str, next)
-	if _, err = dbUpdate(tx, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
-		return err
-	}
+	return saveTableDef(tx, tdef, btree.MODE_INSERT_ONLY)
+}
 
+// взять count префиксов подряд из счетчика в @meta
+func allocPrefixes(tx *DBTX, count int) (uint32, error) {
+	prefix := uint32(TABLE_PREFIX_MIN)
+	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
+	ok, err := dbGet(tx, TDEF_META, meta)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		prefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
+		assert(prefix >= TABLE_PREFIX_MIN)
+	} else {
+		meta.AddStr("val", make([]byte, 4))
+	}
+	binary.LittleEndian.PutUint32(meta.Get("val").Str, prefix+uint32(count))
+	if _, err = dbUpdate(tx, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
+		return 0, err
+	}
+	return prefix, nil
+}
+
+func saveTableDef(tx *DBTX, tdef *TableDef, mode int) error {
 	val, err := json.Marshal(tdef)
 	assert(err == nil)
-	table.AddStr("def", val)
-	_, err = dbUpdate(tx, TDEF_TABLE, *table, btree.MODE_INSERT_ONLY)
-	tx.tablesChanged = true
-	return err
+	rec := (&Record{}).AddStr("name", []byte(tdef.Name)).AddStr("def", val)
+	if _, err = dbUpdate(tx, TDEF_TABLE, *rec, mode); err != nil {
+		return err
+	}
+	tx.tables[tdef.Name] = tdef
+	return nil
+}
+
+// IndexNew добавляет вторичный индекс в уже существующую таблицу
+// строки которые уже лежат в таблице надо проиндексировать, иначе индекс будет врать
+func (tx *DBTX) IndexNew(table string, cols []string) error {
+	old := GetTableDef(tx, table)
+	if old == nil {
+		return fmt.Errorf("table not found: %s", table)
+	}
+	index := slices.Clone(cols)
+	if len(index) == 0 {
+		return errors.New("empty index")
+	}
+	for i, col := range index {
+		if !slices.Contains(old.Cols, col) || slices.Index(index, col) != i {
+			return fmt.Errorf("bad index column: %q", col)
+		}
+	}
+	for _, col := range old.Indexes[0] {
+		if !slices.Contains(index, col) {
+			index = append(index, col)
+		}
+	}
+	if slices.ContainsFunc(old.Indexes, func(existing []string) bool { return slices.Equal(existing, index) }) {
+		return fmt.Errorf("index already exists: %v", cols)
+	}
+
+	// сначала собираем все строки, потом пишем ключи индекса
+	var rows [][]Value
+	sc := Scanner{Cmp1: btree.CMP_GE, Cmp2: btree.CMP_LE}
+	if err := tx.Scan(table, &sc); err != nil {
+		return err
+	}
+	for ; sc.Valid(); sc.Next() {
+		var rec Record
+		if err := sc.Deref(&rec); err != nil {
+			return err
+		}
+		rows = append(rows, rec.Vals)
+	}
+
+	prefix, err := allocPrefixes(tx, 1)
+	if err != nil {
+		return err
+	}
+	tdef := *old // копия, кэш старой схемы не портим
+	tdef.Indexes = append(slices.Clone(old.Indexes), index)
+	tdef.Prefixes = append(slices.Clone(old.Prefixes), prefix)
+	for _, row := range rows {
+		if err := indexAdd(tx, &tdef, len(tdef.Indexes)-1, row); err != nil {
+			return err
+		}
+	}
+	return saveTableDef(tx, &tdef, btree.MODE_UPDATE_ONLY)
 }

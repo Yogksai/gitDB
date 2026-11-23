@@ -8,38 +8,23 @@ import (
 // DBTX транзакция на уровне таблиц, просто обертка над KVTX
 // строка и все ее индексы меняются внутри одной транзакции, так что либо все либо ничего
 type DBTX struct {
-	kv kv.KVTX
-	db *DB
-	// если в транзакции создали таблицу, ее схема уже в кэше db.tables
-	// при откате кэш надо почистить, а то будет таблица которой нет
-	tablesChanged bool
+	kv     kv.KVTX
+	db     *DB
+	tables map[string]*TableDef // схемы которые эта транзакция уже читала
 }
 
 func (db *DB) Begin(tx *DBTX) {
 	tx.db = db
-	tx.tablesChanged = false
+	tx.tables = map[string]*TableDef{}
 	db.kv.Begin(&tx.kv)
 }
 
 func (db *DB) Commit(tx *DBTX) error {
-	err := db.kv.Commit(&tx.kv)
-	if err != nil && tx.tablesChanged {
-		db.clearTableCache()
-	}
-	return err
+	return db.kv.Commit(&tx.kv)
 }
 
 func (db *DB) Abort(tx *DBTX) {
 	db.kv.Abort(&tx.kv)
-	if tx.tablesChanged {
-		db.clearTableCache()
-	}
-}
-
-func (db *DB) clearTableCache() {
-	db.tablesMu.Lock()
-	clear(db.tables)
-	db.tablesMu.Unlock()
 }
 
 // простые операции без явной транзакции, каждая в своей
@@ -73,6 +58,11 @@ func (db *DB) Delete(table string, rec Record) (bool, error) {
 
 func (db *DB) TableNew(tdef *TableDef) error {
 	_, err := db.update(func(tx *DBTX) (bool, error) { return true, tx.TableNew(tdef) })
+	return err
+}
+
+func (db *DB) IndexNew(table string, cols []string) error {
+	_, err := db.update(func(tx *DBTX) (bool, error) { return true, tx.IndexNew(table, cols) })
 	return err
 }
 
