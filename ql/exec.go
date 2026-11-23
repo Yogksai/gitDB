@@ -422,9 +422,27 @@ func ExecTX(tx *table.DBTX, sql string) (*QLResult, error) {
 // один запрос = одна транзакция, ошибка посередине откатывает все
 // (insert на 10 строк где 7-я кривая не оставит первые 6)
 func Exec(db *table.DB, sql string) (*QLResult, error) {
+	stmt, err := ParseStmt(sql)
+	if err != nil {
+		return nil, err
+	}
+	return execAutocommit(db, stmt)
+}
+
+// запрос в своей транзакции
+// если внутри что то паникнуло, транзакцию все равно закрываем, иначе она вечно висит в ongoing
+// и free list больше не отдает страницы, панику кидаем дальше, пусть наверху решают
+func execAutocommit(db *table.DB, stmt any) (res *QLResult, err error) {
 	var tx table.DBTX
 	db.Begin(&tx)
-	res, err := ExecTX(&tx, sql)
+	done := false
+	defer func() {
+		if !done {
+			db.Abort(&tx)
+		}
+	}()
+	res, err = execStmt(&tx, stmt)
+	done = true
 	if err != nil {
 		db.Abort(&tx)
 		return nil, err
@@ -494,21 +512,19 @@ func (s *Session) Exec(sql string) (*QLResult, error) {
 	}
 
 	if s.tx == nil {
-		var tx table.DBTX
-		s.db.Begin(&tx)
-		res, err := execStmt(&tx, stmt)
-		if err != nil {
-			s.db.Abort(&tx)
-			return nil, err
-		}
-		if err := s.db.Commit(&tx); err != nil {
-			return nil, err
-		}
-		return res, nil
+		return execAutocommit(s.db, stmt)
 	}
 	if s.failed {
 		return nil, errors.New("current transaction is aborted, commands ignored until end of transaction block")
 	}
+	// паника посреди BEGIN ... тоже не должна оставить висящую транзакцию
+	defer func() {
+		if r := recover(); r != nil {
+			s.db.Abort(s.tx)
+			s.tx = nil
+			panic(r)
+		}
+	}()
 	res, err := execStmt(s.tx, stmt)
 	if err != nil {
 		s.failed = true

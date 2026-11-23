@@ -684,3 +684,35 @@ func parseDelete(p *Parser) *QLDelete {
 	}
 	return stmt
 }
+
+// SplitStatements режет текст по ; но не внутри 'строк', "имен" и -- комментов
+// rest это недописанный хвост
+func SplitStatements(text string) (stmts []string, rest string) {
+	start := 0
+	var quote byte
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		switch {
+		case quote != 0:
+			if ch == quote {
+				quote = 0 // '' внутри строки это две кавычки подряд, закрылась и открылась, сработает само
+			}
+		case ch == '\'' || ch == '"':
+			quote = ch
+		case ch == '-' && i+1 < len(text) && text[i+1] == '-':
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case ch == ';':
+			if sql := text[start : i+1]; strings.Trim(sql, " \t\r\n;") != "" {
+				stmts = append(stmts, sql)
+			}
+			start = i + 1
+		}
+	}
+	rest = text[start:]
+	if strings.TrimSpace(rest) == "" {
+		rest = ""
+	}
+	return stmts, rest
+}

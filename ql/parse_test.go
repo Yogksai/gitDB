@@ -146,3 +146,13 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitStatements(t *testing.T) {
+	stmts, rest := SplitStatements("select 1; select 'a;b' as \"x;y\" -- ;коммент\n; ;  insert into t")
+	if len(stmts) != 2 || stmts[0] != "select 1;" || rest != "  insert into t" {
+		t.Fatalf("%q %q", stmts, rest)
+	}
+	if _, rest := SplitStatements("select 1;  \n"); rest != "" {
+		t.Fatalf("хвост из пробелов должен быть пустым: %q", rest)
+	}
+}
