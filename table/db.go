@@ -151,6 +151,21 @@ func dbUpdate(tx *DBTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 		return false, err
 	}
 	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
+	if tdef.hasConstraints() {
+		if mode == btree.MODE_INSERT_ONLY {
+			// строка с таким pk уже есть, вставки не будет, и проверять нечего
+			// (а то вместо "duplicate key" вылезла бы ошибка внешнего ключа)
+			if _, exists := tx.kv.Get(key); exists {
+				return false, nil
+			}
+		}
+		if err := checkUnique(tx, tdef, values); err != nil {
+			return false, err
+		}
+		if err := checkParents(tx, tdef, values); err != nil {
+			return false, err
+		}
+	}
 	val := encodeValues(nil, values[tdef.PKeys():])
 	req := btree.UpdateReq{Key: key, Val: val, Mode: mode}
 	if _, err = tx.kv.Update(&req); err != nil {
@@ -173,6 +188,9 @@ func dbUpdate(tx *DBTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 func dbDelete(tx *DBTX, tdef *TableDef, rec Record) (bool, error) {
 	values, err := checkRecord(tdef, rec, tdef.PKeys())
 	if err != nil {
+		return false, err
+	}
+	if err := checkChildren(tx, tdef, values[:tdef.PKeys()]); err != nil {
 		return false, err
 	}
 	req := btree.DeleteReq{Key: encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])}
@@ -251,6 +269,9 @@ func tableDefCheck(tdef *TableDef) error {
 		}
 	}
 
+	if err := checkUniqueCols(tdef); err != nil {
+		return err
+	}
 	// pk обязан быть первыми колонками, так значение строки это просто хвост колонок
 	pk := tdef.Indexes[0]
 	if len(pk) == 0 || len(pk) > len(tdef.Cols) || !slices.Equal(pk, tdef.Cols[:len(pk)]) {
@@ -283,6 +304,10 @@ func tableDefCheck(tdef *TableDef) error {
 //  2. взять префиксы из @meta (по одному на индекс) и подвинуть счетчик
 //  3. положить схему json-ом в @table
 func (tx *DBTX) TableNew(tdef *TableDef) error {
+	if err := checkForeignKeys(tx, tdef); err != nil {
+		return err
+	}
+	addForeignKeyIndexes(tdef)
 	if err := tableDefCheck(tdef); err != nil {
 		return err
 	}
@@ -301,6 +326,9 @@ func (tx *DBTX) TableNew(tdef *TableDef) error {
 	}
 	for i := range tdef.Indexes {
 		tdef.Prefixes = append(tdef.Prefixes, prefix+uint32(i))
+	}
+	if err := linkParents(tx, tdef); err != nil {
+		return err
 	}
 	return saveTableDef(tx, tdef, btree.MODE_INSERT_ONLY)
 }
@@ -339,7 +367,8 @@ func saveTableDef(tx *DBTX, tdef *TableDef, mode int) error {
 
 // IndexNew добавляет вторичный индекс в уже существующую таблицу
 // строки которые уже лежат в таблице надо проиндексировать, иначе индекс будет врать
-func (tx *DBTX) IndexNew(table string, cols []string) error {
+// unique значит все колонки cols вместе не повторяются
+func (tx *DBTX) IndexNew(table string, cols []string, unique bool) error {
 	old := GetTableDef(tx, table)
 	if old == nil {
 		return fmt.Errorf("table not found: %s", table)
@@ -358,8 +387,10 @@ func (tx *DBTX) IndexNew(table string, cols []string) error {
 			index = append(index, col)
 		}
 	}
-	if slices.ContainsFunc(old.Indexes, func(existing []string) bool { return slices.Equal(existing, index) }) {
-		return fmt.Errorf("index already exists: %v", cols)
+	for i, existing := range old.Indexes {
+		if slices.Equal(existing, index) && (old.UniqueLen(i) > 0) == unique {
+			return fmt.Errorf("index already exists: %v", cols)
+		}
 	}
 
 	// сначала собираем все строки, потом пишем ключи индекса
@@ -383,6 +414,32 @@ func (tx *DBTX) IndexNew(table string, cols []string) error {
 	tdef := *old // копия, кэш старой схемы не портим
 	tdef.Indexes = append(slices.Clone(old.Indexes), index)
 	tdef.Prefixes = append(slices.Clone(old.Prefixes), prefix)
+	if unique || old.UniqueCols != nil {
+		tdef.UniqueCols = slices.Clone(old.UniqueCols)
+		if tdef.UniqueCols == nil {
+			tdef.UniqueCols = make([]int, len(old.Indexes))
+		}
+		uniqueLen := 0
+		if unique {
+			uniqueLen = len(cols)
+		}
+		tdef.UniqueCols = append(tdef.UniqueCols, uniqueLen)
+	}
+	// старые строки уже могут повторяться, тогда unique индекс создать нельзя
+	if unique {
+		seen := map[string]bool{}
+		for _, row := range rows {
+			var vals []Value
+			for _, col := range cols {
+				vals = append(vals, row[slices.Index(tdef.Cols, col)])
+			}
+			key := string(encodeValues(nil, vals))
+			if seen[key] {
+				return fmt.Errorf("could not create unique index, key (%s) is duplicated", strings.Join(cols, ", "))
+			}
+			seen[key] = true
+		}
+	}
 	for _, row := range rows {
 		if err := indexAdd(tx, &tdef, len(tdef.Indexes)-1, row); err != nil {
 			return err

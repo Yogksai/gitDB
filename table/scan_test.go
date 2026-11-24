@@ -189,10 +189,10 @@ func TestIndexNewBackfill(t *testing.T) {
 	}
 	db.Insert("users", user(1, "alice", 30))
 	db.Insert("users", user(2, "bob", 25))
-	if err := db.IndexNew("users", []string{"age"}); err != nil {
+	if err := db.IndexNew("users", []string{"age"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.IndexNew("users", []string{"age"}); err == nil {
+	if err := db.IndexNew("users", []string{"age"}, false); err == nil {
 		t.Fatal("один и тот же индекс создался два раза")
 	}
 	db.Insert("users", user(3, "carol", 27)) // новая строка, индекс уже живой

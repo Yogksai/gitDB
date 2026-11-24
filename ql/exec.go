@@ -401,7 +401,7 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		}
 		return &QLResult{Tag: "CREATE TABLE"}, nil
 	case *QLCreateIndex:
-		if err := tx.IndexNew(req.Table, req.Cols); err != nil {
+		if err := tx.IndexNew(req.Table, req.Cols, false); err != nil {
 			return nil, err
 		}
 		return &QLResult{Tag: "CREATE INDEX"}, nil

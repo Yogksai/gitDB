@@ -55,12 +55,22 @@ func (rec *Record) Get(col string) *Value {
 // TableDef схема таблицы
 // Indexes[0] это primary key, остальные вторичные индексы
 // у каждого индекса свой префикс, выдаются при создании таблицы
+//
+// поля ниже Prefixes появились позже, у старых баз их в json нет и они просто пустые
 type TableDef struct {
 	Name     string
 	Types    []uint32
 	Cols     []string
 	Indexes  [][]string
 	Prefixes []uint32
+	// UniqueCols[i] сколько первых колонок индекса i уникальны, 0 обычный индекс, nil нигде нет unique
+	UniqueCols   []int        `json:",omitempty"`
+	ForeignKeys  []ForeignKey `json:",omitempty"`
+	ReferencedBy []string     `json:",omitempty"` // кто на нас ссылается, чтобы при удалении знать где искать детей
+}
+
+func (tdef *TableDef) hasConstraints() bool {
+	return tdef.UniqueCols != nil || tdef.ForeignKeys != nil || tdef.ReferencedBy != nil
 }
 
 // сколько первых колонок это primary key

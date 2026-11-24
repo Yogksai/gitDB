@@ -61,8 +61,8 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	return err
 }
 
-func (db *DB) IndexNew(table string, cols []string) error {
-	_, err := db.update(func(tx *DBTX) (bool, error) { return true, tx.IndexNew(table, cols) })
+func (db *DB) IndexNew(table string, cols []string, unique bool) error {
+	_, err := db.update(func(tx *DBTX) (bool, error) { return true, tx.IndexNew(table, cols, unique) })
 	return err
 }
 
