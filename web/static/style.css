@@ -1,0 +1,162 @@
+/* темная тема, один шрифт, один акцент (кнопка выполнить) */
+:root {
+  --bg: #0e1013;
+  --panel: #161a1f;
+  --line: #242a31;
+  --text: #c8ced6;
+  --bright: #eef1f4;
+  --dim: #6c7580;
+  --accent: #4cc38a;
+  --error: #f07178;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+header {
+  height: 34px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.logo { color: var(--bright); font-weight: bold; }
+.dim { color: var(--dim); }
+.pad { padding: 6px 12px; margin: 0; }
+[hidden] { display: none !important; }
+
+main {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr) minmax(0, 1fr);
+  height: calc(100% - 34px);
+}
+
+aside, section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border-right: 1px solid var(--line);
+}
+section:last-child { border-right: none; }
+
+.title {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* список таблиц */
+#table-list { list-style: none; margin: 0; padding: 4px 0; overflow: auto; }
+#table-list li { padding: 2px 12px; cursor: pointer; display: flex; justify-content: space-between; }
+#table-list li:hover { background: var(--panel); }
+#table-list li.active { background: var(--panel); color: var(--bright); }
+
+/* просмотр таблицы */
+#schema { border-bottom: 1px solid var(--line); white-space: pre-wrap; }
+#schema .pk { color: var(--bright); }
+.scroll { flex: 1; overflow: auto; }
+
+table { border-collapse: collapse; }
+th, td {
+  padding: 2px 12px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  text-align: left;
+  white-space: pre;
+}
+th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  color: var(--dim);
+  font-weight: normal;
+}
+td.int { text-align: right; }
+td.hex { color: var(--dim); }
+
+#pager {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+}
+
+button.link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+button.link:hover:not(:disabled) { color: var(--bright); }
+button.link:disabled { color: var(--dim); cursor: default; }
+
+/* консоль */
+#output {
+  flex: 1;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 12px;
+  font: inherit;
+  white-space: pre;
+}
+#output .echo { color: var(--dim); }
+#output .error { color: var(--error); }
+#output .notice { color: var(--dim); }
+
+#input-form {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+}
+#prompt { color: var(--dim); padding-top: 1px; white-space: pre; }
+#input {
+  flex: 1;
+  background: transparent;
+  color: var(--bright);
+  border: none;
+  outline: none;
+  resize: none;
+  font: inherit;
+  padding: 0;
+}
+#run {
+  background: var(--accent);
+  color: var(--bg);
+  border: none;
+  border-radius: 3px;
+  padding: 2px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+#run:disabled { opacity: 0.5; cursor: default; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* узкий экран, все друг под другом */
+@media (max-width: 900px) {
+  main { grid-template-columns: 1fr; grid-template-rows: auto 45vh 55vh; height: auto; }
+  aside, section { border-right: none; border-bottom: 1px solid var(--line); }
+  #table-list { max-height: 20vh; }
+}

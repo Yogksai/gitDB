@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gitdb</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <span class="logo">gitdb</span>
+  <span id="database" class="dim"></span>
+</header>
+<main>
+  <aside id="tables">
+    <div class="title">таблицы</div>
+    <ul id="table-list"></ul>
+    <p id="no-tables" class="dim pad" hidden>пусто, создай таблицу в консоли</p>
+  </aside>
+
+  <section id="viewer">
+    <div class="title">
+      <span id="viewer-title">выбери таблицу слева</span>
+      <span class="dim">только чтение</span>
+    </div>
+    <div id="schema" class="pad" hidden></div>
+    <p id="tx-hint" class="pad dim" hidden>* в консоли открыта транзакция, тут видно только закоммиченное</p>
+    <div class="scroll"><table id="rows"></table></div>
+    <div id="pager" hidden>
+      <button id="prev" class="link" type="button">← назад</button>
+      <span id="page-info" class="dim"></span>
+      <button id="next" class="link" type="button">дальше →</button>
+    </div>
+  </section>
+
+  <section id="console">
+    <div class="title">
+      <span>консоль</span>
+      <span class="dim">enter после ; выполняет, shift+enter новая строка, \? помощь</span>
+    </div>
+    <pre id="output"></pre>
+    <form id="input-form">
+      <span id="prompt">gitdb=&gt;</span>
+      <textarea id="input" rows="3" spellcheck="false" autocomplete="off" autofocus></textarea>
+      <button id="run" type="submit">выполнить</button>
+    </form>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
