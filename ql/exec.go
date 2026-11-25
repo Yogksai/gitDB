@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 
+	"GitDB/btree"
 	"GitDB/table"
 )
 
@@ -19,7 +19,7 @@ type QLResult struct {
 // строки таблицы по WHERE, индекс выбирает planScan, а WHERE проверяем целиком на каждой строке
 // fn вернул false значит хватит, дальше не читаем (для LIMIT)
 func scanWhere(tx *table.DBTX, tdef *table.TableDef, where QLNode, fn func(table.Record) (bool, error)) error {
-	sc := planScan(tdef, where)
+	sc := planScan(tdef, tdef.Name, where, table.Record{})
 	if err := tx.Scan(tdef.Name, &sc); err != nil {
 		return err
 	}
@@ -66,169 +66,6 @@ func mustTable(tx *table.DBTX, name string) (*table.TableDef, error) {
 	return tdef, nil
 }
 
-// SELECT
-
-type selectedRow struct {
-	input  table.Record  // строка таблицы, по ней считается ORDER BY
-	output []table.Value // то что отдаем
-}
-
-func execSelect(req *QLSelect, tx *table.DBTX) (*QLResult, error) {
-	res := &QLResult{}
-	var rows []selectedRow
-	add := func(input table.Record) (bool, error) {
-		names, vals, err := selectOutput(req, input)
-		if err != nil {
-			return false, err
-		}
-		res.Names = names
-		rows = append(rows, selectedRow{input, vals})
-		if req.OrderBy != nil {
-			return true, nil // сортировать надо все
-		}
-		// без ORDER BY можно остановиться как только набрали OFFSET + LIMIT
-		return int64(len(rows))-req.Offset < req.Limit, nil
-	}
-
-	if req.Table == "" {
-		// select без from, одна пустая строка
-		if ok, err := matches(table.Record{}, req.Where); err != nil {
-			return nil, err
-		} else if ok {
-			if _, err := add(table.Record{}); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		tdef, err := mustTable(tx, req.Table)
-		if err != nil {
-			return nil, err
-		}
-		if err := scanWhere(tx, tdef, req.Where, add); err != nil {
-			return nil, err
-		}
-		if res.Names == nil {
-			res.Names = expandNames(req, tdef) // пустой результат, но заголовок все равно нужен
-		}
-	}
-
-	if req.OrderBy != nil {
-		if err := sortRows(req, res.Names, rows); err != nil {
-			return nil, err
-		}
-	}
-	start := min(req.Offset, int64(len(rows)))
-	end := start + min(req.Limit, int64(len(rows))-start)
-	for _, row := range rows[start:end] {
-		res.Rows = append(res.Rows, row.output)
-	}
-	res.Count = len(res.Rows)
-	res.Tag = fmt.Sprintf("SELECT %d", res.Count)
-	return res, nil
-}
-
-// * разворачивается во все колонки, остальное считается по строке
-func selectOutput(req *QLSelect, input table.Record) ([]string, []table.Value, error) {
-	var names []string
-	var vals []table.Value
-	for i, expr := range req.Output {
-		if expr.Type == QL_STAR {
-			if req.Table == "" {
-				return nil, nil, errors.New("SELECT * with no tables specified is not valid")
-			}
-			names = append(names, input.Cols...)
-			vals = append(vals, input.Vals...)
-			continue
-		}
-		out, err := evalAll(input, []QLNode{expr})
-		if err != nil {
-			return nil, nil, err
-		}
-		names = append(names, req.Names[i])
-		vals = append(vals, out[0])
-	}
-	return names, vals, nil
-}
-
-func expandNames(req *QLSelect, tdef *table.TableDef) []string {
-	var names []string
-	for i, expr := range req.Output {
-		if expr.Type == QL_STAR {
-			names = append(names, tdef.Cols...)
-		} else {
-			names = append(names, req.Names[i])
-		}
-	}
-	return names
-}
-
-// ORDER BY как в postgres
-//   - имя колонки результата (alias)
-//   - номер колонки результата, ORDER BY 2
-//   - иначе любое выражение по строке таблицы
-func sortRows(req *QLSelect, names []string, rows []selectedRow) error {
-	keys := make([][]table.Value, len(rows))
-	for i, row := range rows {
-		for _, item := range req.OrderBy {
-			val, err := orderKey(item.Expr, names, row)
-			if err != nil {
-				return err
-			}
-			keys[i] = append(keys[i], val)
-		}
-	}
-	var sortErr error
-	order := make([]int, len(rows))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool {
-		for k, item := range req.OrderBy {
-			left, right := keys[order[a]][k], keys[order[b]][k]
-			if left.Type != right.Type {
-				sortErr = errors.New("ORDER BY values have different types")
-				return false
-			}
-			result := compareValues(left, right)
-			if item.Desc {
-				result = -result
-			}
-			if result != 0 {
-				return result < 0
-			}
-		}
-		return false
-	})
-	if sortErr != nil {
-		return sortErr
-	}
-	sorted := make([]selectedRow, len(rows))
-	for i, idx := range order {
-		sorted[i] = rows[idx]
-	}
-	copy(rows, sorted)
-	return nil
-}
-
-func orderKey(expr QLNode, names []string, row selectedRow) (table.Value, error) {
-	if expr.Type == QL_I64 {
-		if expr.I64 < 1 || int(expr.I64) > len(row.output) {
-			return table.Value{}, fmt.Errorf("ORDER BY position %d is not in select list", expr.I64)
-		}
-		return row.output[expr.I64-1], nil
-	}
-	if expr.Type == QL_SYM {
-		if idx := slices.Index(names, string(expr.Str)); idx >= 0 {
-			return row.output[idx], nil
-		}
-	}
-	out, err := evalAll(row.input, []QLNode{expr})
-	if err != nil {
-		return table.Value{}, err
-	}
-	return out[0], nil
-}
-
 // INSERT
 
 func execInsert(req *QLInsert, tx *table.DBTX) (*QLResult, error) {
@@ -241,9 +78,9 @@ func execInsert(req *QLInsert, tx *table.DBTX) (*QLResult, error) {
 		names = tdef.Cols
 	}
 	pk := tdef.Indexes[0]
-	// конфликт у нас бывает только по pk, другие уникальные индексы не умеем
-	if req.ConflictCols != nil && !sameColumns(req.ConflictCols, pk) {
-		return nil, errors.New("there is no unique constraint matching the ON CONFLICT specification")
+	// ON CONFLICT (cols) должно совпасть с pk или с каким то UNIQUE
+	if req.ConflictCols != nil && conflictIndex(tdef, req.ConflictCols) < 0 {
+		return nil, errors.New("there is no unique or exclusion constraint matching the ON CONFLICT specification")
 	}
 	for _, name := range req.SetNames {
 		if slices.Contains(pk, name) {
@@ -262,24 +99,30 @@ func execInsert(req *QLInsert, tx *table.DBTX) (*QLResult, error) {
 		}
 		rec := table.Record{Cols: names, Vals: vals}
 		inserted, err := tx.Insert(req.Table, rec)
-		if err != nil {
+		var uniqueErr *table.UniqueError
+		switch {
+		case inserted:
+			count++
+			continue
+		case err == nil: // дубль pk
+			uniqueErr = &table.UniqueError{Table: req.Table, Cols: pk}
+		case !errors.As(err, &uniqueErr):
+			return nil, err // внешний ключ, тип и прочее, ON CONFLICT это не лечит
+		}
+		// конфликт по uniqueErr.Cols, ON CONFLICT (x) ловит только конфликт по x
+		if req.OnConflict == CONFLICT_ERROR || (req.ConflictCols != nil && !sameColumns(req.ConflictCols, uniqueErr.Cols)) {
+			if err == nil {
+				return nil, fmt.Errorf("duplicate key value violates unique constraint %q", req.Table+"_pkey")
+			}
 			return nil, err
 		}
-		if inserted {
-			count++
+		if req.OnConflict == CONFLICT_NOTHING {
 			continue
 		}
-		switch req.OnConflict {
-		case CONFLICT_ERROR:
-			return nil, fmt.Errorf("duplicate key value violates unique constraint %q", req.Table+"_pkey")
-		case CONFLICT_NOTHING:
-			continue
-		case CONFLICT_UPDATE:
-			if err := upsertRow(req, tx, tdef, rec); err != nil {
-				return nil, err
-			}
-			count++
+		if err := upsertRow(req, tx, tdef, rec, uniqueErr.Cols); err != nil {
+			return nil, err
 		}
+		count++
 	}
 	return &QLResult{Tag: fmt.Sprintf("INSERT 0 %d", count), Count: count}, nil
 }
@@ -288,18 +131,34 @@ func sameColumns(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// ON CONFLICT DO UPDATE, в SET видно старую строку как есть и новую как excluded.col
-func upsertRow(req *QLInsert, tx *table.DBTX, tdef *table.TableDef, rec table.Record) error {
-	existing := table.Record{}
-	for _, col := range tdef.Indexes[0] {
-		existing.Cols = append(existing.Cols, col)
-		existing.Vals = append(existing.Vals, *rec.Get(col))
+// какой индекс уникален ровно по этим колонкам, -1 если никакой
+func conflictIndex(tdef *table.TableDef, cols []string) int {
+	for i, index := range tdef.Indexes {
+		uniqueLen := tdef.UniqueLen(i)
+		if uniqueLen > 0 && sameColumns(index[:uniqueLen], cols) {
+			return i
+		}
 	}
-	ok, err := tx.Get(req.Table, &existing)
-	if err != nil {
+	return -1
+}
+
+// ON CONFLICT DO UPDATE, в SET видно старую строку как есть и новую как excluded.col
+// старую строку ищем по колонкам на которых случился конфликт (pk или unique)
+func upsertRow(req *QLInsert, tx *table.DBTX, tdef *table.TableDef, rec table.Record, cols []string) error {
+	key := table.Record{}
+	for _, col := range tdef.Indexes[conflictIndex(tdef, cols)][:len(cols)] {
+		key.Cols = append(key.Cols, col)
+		key.Vals = append(key.Vals, *rec.Get(col))
+	}
+	sc := table.Scanner{Cmp1: btree.CMP_GE, Key1: key, Cmp2: btree.CMP_LE, Key2: key}
+	if err := tx.Scan(req.Table, &sc); err != nil {
 		return err
 	}
-	assert(ok) // Insert только что сказал что строка есть
+	assert(sc.Valid()) // Insert только что сказал что строка есть
+	var existing table.Record
+	if err := sc.Deref(&existing); err != nil {
+		return err
+	}
 	env := table.Record{Cols: slices.Clone(existing.Cols), Vals: slices.Clone(existing.Vals)}
 	for i, col := range rec.Cols {
 		env.Cols = append(env.Cols, "excluded."+col)
@@ -401,7 +260,7 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		}
 		return &QLResult{Tag: "CREATE TABLE"}, nil
 	case *QLCreateIndex:
-		if err := tx.IndexNew(req.Table, req.Cols, false); err != nil {
+		if err := tx.IndexNew(req.Table, req.Cols, req.Unique); err != nil {
 			return nil, err
 		}
 		return &QLResult{Tag: "CREATE INDEX"}, nil

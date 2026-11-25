@@ -52,7 +52,7 @@ func TestPlanScan(t *testing.T) {
 		if where != "" {
 			node = mustParse(t, "select 1 from t where "+where).(*QLSelect).Where
 		}
-		sc := planScan(tdef, node)
+		sc := planScan(tdef, "t", node, table.Record{})
 		key := func(rec table.Record) string {
 			var parts []string
 			for i, col := range rec.Cols {

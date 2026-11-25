@@ -58,7 +58,7 @@ func TestParseStatements(t *testing.T) {
 		WHERE a > 1 AND b != 'x'
 		ORDER BY b DESC, 1
 		OFFSET 10 LIMIT 20;`).(*QLSelect)
-	if fmt.Sprint(sel.Names) != "[a b2 total *]" || sel.Table != "foo" ||
+	if fmt.Sprint(sel.Names) != "[a b2 total *]" || len(sel.From) != 1 || sel.From[0].Table != "foo" ||
 		sel.Where.String() != `(and (> a 1) (!= b "x"))` ||
 		len(sel.OrderBy) != 2 || !sel.OrderBy[0].Desc || sel.OrderBy[1].Desc ||
 		sel.Offset != 10 || sel.Limit != 20 {
@@ -67,7 +67,7 @@ func TestParseStatements(t *testing.T) {
 	if names := mustParse(t, "select a + 1, x from t").(*QLSelect).Names; fmt.Sprint(names) != "[?column? x]" {
 		t.Fatal("имена без AS:", names)
 	}
-	if noFrom := mustParse(t, "select 1 + 1").(*QLSelect); noFrom.Table != "" {
+	if noFrom := mustParse(t, "select 1 + 1").(*QLSelect); len(noFrom.From) != 0 {
 		t.Fatal("select без from")
 	}
 
@@ -137,8 +137,7 @@ func TestParseErrors(t *testing.T) {
 		"select null",
 		`select "abc from t`,
 		"insert into t values (1) on conflict do update set a = 1", // без (колонок)
-		"create unique index on t (a)",
-		"select a from t index by a = 1", // старый синтаксис больше не работает
+		"select a from t index by a = 1",                           // старый синтаксис больше не работает
 	}
 	for _, sql := range bad {
 		if _, err := ParseStmt(sql); err == nil {

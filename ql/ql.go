@@ -28,6 +28,8 @@ const (
 	QL_CMP_LE = 13 // <=
 	QL_CMP_EQ = 14 // =
 	QL_CMP_NE = 15 // != или <>
+	QL_LIKE   = 16 // like, % любой кусок, _ один символ
+	QL_ILIKE  = 17 // ilike, то же без учета регистра
 	// арифметика
 	QL_ADD = 20
 	QL_SUB = 21
@@ -45,14 +47,15 @@ const (
 	// всякое
 	QL_SYM  = 100 // имя колонки, может быть с таблицей users.name
 	QL_TUP  = 101 // (a, b)
-	QL_STAR = 102 // select *
+	QL_STAR = 102 // select *, в Str алиас если u.*
+	QL_CALL = 103 // вызов функции, имя в Str, аргументы в Kids, count(*) это (count *)
 )
 
 var opNames = map[uint32]string{
 	QL_CMP_GE: ">=", QL_CMP_GT: ">", QL_CMP_LT: "<", QL_CMP_LE: "<=",
 	QL_CMP_EQ: "=", QL_CMP_NE: "!=", QL_ADD: "+", QL_SUB: "-", QL_MUL: "*",
 	QL_DIV: "/", QL_MOD: "%", QL_CONCAT: "||", QL_AND: "and", QL_OR: "or", QL_NOT: "not",
-	QL_NEG: "-", QL_TUP: "tuple",
+	QL_NEG: "-", QL_TUP: "tuple", QL_LIKE: "like", QL_ILIKE: "ilike",
 }
 
 // печатает дерево как в лиспе, чисто для тестов и отладки
@@ -65,11 +68,17 @@ func (node QLNode) String() string {
 	case QL_STR:
 		return fmt.Sprintf("%q", node.Str)
 	case QL_STAR:
+		if len(node.Str) > 0 {
+			return string(node.Str) + ".*"
+		}
 		return "*"
 	case QL_UNINIT:
 		return "<nil>"
 	}
 	parts := []string{opNames[node.Type]}
+	if node.Type == QL_CALL {
+		parts[0] = string(node.Str)
+	}
 	for _, kid := range node.Kids {
 		parts = append(parts, kid.String())
 	}

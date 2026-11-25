@@ -2,6 +2,7 @@ package ql
 
 import (
 	"slices"
+	"strings"
 
 	"GitDB/btree"
 	"GitDB/table"
@@ -10,6 +11,9 @@ import (
 // самый тупой планировщик, режем WHERE по AND и ищем куски типа колонка = 5 или колонка > 5
 // берем индекс где больше всего первых колонок зажато через =, плюс диапазон на следующей
 // WHERE все равно потом проверяется на каждой строке, так что накосячить тут можно только в скорости
+//
+// при JOIN планируем каждую таблицу отдельно, и "константой" считается все что уже известно
+// из строк внешних таблиц (outer), так o.user_id = u.id для orders превращается в o.user_id = 5
 
 type colBounds struct {
 	eq    *table.Value
@@ -22,25 +26,29 @@ type bound struct {
 	val table.Value
 }
 
-func planScan(tdef *table.TableDef, where QLNode) table.Scanner {
+type condition struct {
+	col string
+	op  uint32
+	val table.Value
+}
+
+func planScan(tdef *table.TableDef, alias string, where QLNode, outer table.Record) table.Scanner {
 	bounds := map[string]*colBounds{}
 	for _, part := range splitAnd(where) {
-		col, cmpCode, val, ok := simpleCondition(tdef, part)
-		if !ok {
-			continue
-		}
-		colBound := bounds[col]
-		if colBound == nil {
-			colBound = &colBounds{}
-			bounds[col] = colBound
-		}
-		switch {
-		case cmpCode == QL_CMP_EQ && colBound.eq == nil:
-			colBound.eq = &val
-		case (cmpCode == QL_CMP_GT || cmpCode == QL_CMP_GE) && colBound.lower == nil:
-			colBound.lower = &bound{toBtreeCmp(cmpCode), val}
-		case (cmpCode == QL_CMP_LT || cmpCode == QL_CMP_LE) && colBound.upper == nil:
-			colBound.upper = &bound{toBtreeCmp(cmpCode), val}
+		for _, cond := range indexConditions(tdef, alias, part, outer) {
+			colBound := bounds[cond.col]
+			if colBound == nil {
+				colBound = &colBounds{}
+				bounds[cond.col] = colBound
+			}
+			switch {
+			case cond.op == QL_CMP_EQ && colBound.eq == nil:
+				colBound.eq = &cond.val
+			case (cond.op == QL_CMP_GT || cond.op == QL_CMP_GE) && colBound.lower == nil:
+				colBound.lower = &bound{toBtreeCmp(cond.op), cond.val}
+			case (cond.op == QL_CMP_LT || cond.op == QL_CMP_LE) && colBound.upper == nil:
+				colBound.upper = &bound{toBtreeCmp(cond.op), cond.val}
+			}
 		}
 	}
 
@@ -104,41 +112,100 @@ func splitAnd(node QLNode) []QLNode {
 	return []QLNode{node}
 }
 
-// колонка op константа или константа op колонка (тогда op переворачиваем, 5 < a это a > 5)
-// константа должна считаться без строки и тип должен совпасть с колонкой, иначе пусть разбирается фильтр
-func simpleCondition(tdef *table.TableDef, node QLNode) (string, uint32, table.Value, bool) {
+func andNodes(a, b QLNode) QLNode {
+	switch {
+	case a.Type == QL_UNINIT:
+		return b
+	case b.Type == QL_UNINIT:
+		return a
+	}
+	return binop(QL_AND, a, b)
+}
+
+// что из куска WHERE можно отдать индексу
+//   - колонка op константа или константа op колонка (тогда op переворачиваем, 5 < a это a > 5)
+//   - колонка LIKE 'abc%' это диапазон от 'abc' до 'abd' не включая
+func indexConditions(tdef *table.TableDef, alias string, node QLNode, outer table.Record) []condition {
+	if node.Type == QL_LIKE {
+		col, ok := tableColumn(tdef, alias, node.Kids[0])
+		if !ok || columnType(tdef, col) != table.TYPE_BYTES {
+			return nil
+		}
+		pattern, ok := constantValue(tdef, alias, node.Kids[1], outer, table.TYPE_BYTES)
+		if !ok {
+			return nil
+		}
+		prefix := likePrefix(pattern.Str)
+		if len(prefix) == 0 {
+			return nil // '%abc' индекс не поможет, только полный скан
+		}
+		conds := []condition{{col, QL_CMP_GE, table.Value{Type: table.TYPE_BYTES, Str: prefix}}}
+		if upper, ok := nextPrefix(prefix); ok {
+			conds = append(conds, condition{col, QL_CMP_LT, table.Value{Type: table.TYPE_BYTES, Str: upper}})
+		}
+		return conds
+	}
+
 	flipped := map[uint32]uint32{
 		QL_CMP_EQ: QL_CMP_EQ, QL_CMP_GT: QL_CMP_LT, QL_CMP_GE: QL_CMP_LE,
 		QL_CMP_LT: QL_CMP_GT, QL_CMP_LE: QL_CMP_GE,
 	}
 	if _, ok := flipped[node.Type]; !ok {
-		return "", 0, table.Value{}, false
+		return nil
 	}
 	column, constant, op := node.Kids[0], node.Kids[1], node.Type
-	if column.Type != QL_SYM {
+	col, ok := tableColumn(tdef, alias, column)
+	if !ok {
 		column, constant, op = constant, column, flipped[op]
+		if col, ok = tableColumn(tdef, alias, column); !ok {
+			return nil
+		}
 	}
-	if column.Type != QL_SYM || usesColumns(constant) {
-		return "", 0, table.Value{}, false
+	val, ok := constantValue(tdef, alias, constant, outer, columnType(tdef, col))
+	if !ok {
+		return nil
 	}
-	col := columnName(string(column.Str))
-	idx := slices.Index(tdef.Cols, col)
-	if idx < 0 {
-		return "", 0, table.Value{}, false
-	}
-	ctx := evalContext{}
-	eval(&ctx, constant)
-	if ctx.err != nil || ctx.out.Type != tdef.Types[idx] {
-		return "", 0, table.Value{}, false
-	}
-	return col, op, ctx.out, true
+	return []condition{{col, op, val}}
 }
 
-func usesColumns(node QLNode) bool {
-	if node.Type == QL_SYM {
+// колонка этой таблицы, alias.col или просто col
+func tableColumn(tdef *table.TableDef, alias string, node QLNode) (string, bool) {
+	if node.Type != QL_SYM {
+		return "", false
+	}
+	name := string(node.Str)
+	if dot := strings.IndexByte(name, '.'); dot >= 0 {
+		if name[:dot] != alias {
+			return "", false
+		}
+		name = name[dot+1:]
+	}
+	return name, slices.Contains(tdef.Cols, name)
+}
+
+func columnType(tdef *table.TableDef, col string) uint32 {
+	return tdef.Types[slices.Index(tdef.Cols, col)]
+}
+
+// выражение которое считается без строки этой таблицы, только по outer
+// тип должен совпасть с колонкой, иначе пусть разбирается фильтр
+func constantValue(tdef *table.TableDef, alias string, node QLNode, outer table.Record, want uint32) (table.Value, bool) {
+	if refersTo(tdef, alias, node) {
+		return table.Value{}, false
+	}
+	ctx := evalContext{env: outer}
+	eval(&ctx, node)
+	if ctx.err != nil || ctx.out.Type != want {
+		return table.Value{}, false
+	}
+	return ctx.out, true
+}
+
+func refersTo(tdef *table.TableDef, alias string, node QLNode) bool {
+	if _, ok := tableColumn(tdef, alias, node); ok {
 		return true
 	}
-	return slices.ContainsFunc(node.Kids, usesColumns)
+	return slices.ContainsFunc(node.Kids, func(kid QLNode) bool { return refersTo(tdef, alias, kid) })
 }
 
 func toBtreeCmp(op uint32) int {
@@ -146,4 +213,36 @@ func toBtreeCmp(op uint32) int {
 		QL_CMP_GE: btree.CMP_GE, QL_CMP_GT: btree.CMP_GT,
 		QL_CMP_LT: btree.CMP_LT, QL_CMP_LE: btree.CMP_LE,
 	}[op]
+}
+
+// кусок шаблона до первого % или _, \% это просто процент
+func likePrefix(pattern []byte) []byte {
+	var prefix []byte
+	for i := 0; i < len(pattern); i++ {
+		switch ch := pattern[i]; {
+		case ch == '\\' && i+1 < len(pattern):
+			i++
+			prefix = append(prefix, pattern[i])
+		case ch == '%' || ch == '_':
+			return prefix
+		default:
+			prefix = append(prefix, ch)
+		}
+	}
+	return prefix
+}
+
+// самая маленькая строка которая больше всех строк начинающихся с prefix
+// abc -> abd, ab\xff -> ac, из одних \xff не бывает (тогда верхней границы нет)
+func nextPrefix(prefix []byte) ([]byte, bool) {
+	next := slices.Clone(prefix)
+	for len(next) > 0 {
+		last := len(next) - 1
+		if next[last] < 0xff {
+			next[last]++
+			return next, true
+		}
+		next = next[:last]
+	}
+	return nil, false
 }

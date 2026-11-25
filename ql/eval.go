@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"slices"
+	"strings"
 
 	"GitDB/table"
 )
@@ -73,6 +75,15 @@ func eval(ctx *evalContext, node QLNode) {
 		evalConcat(ctx, node)
 	case QL_CMP_GE, QL_CMP_GT, QL_CMP_LT, QL_CMP_LE, QL_CMP_EQ, QL_CMP_NE:
 		evalCmp(ctx, node)
+	case QL_LIKE, QL_ILIKE:
+		evalLike(ctx, node)
+	case QL_CALL:
+		// агрегаты до сюда не доходят, GROUP BY заранее заменяет их на готовые значения
+		if slices.Contains(aggregateNames, string(node.Str)) {
+			evalErr(ctx, "aggregate functions are not allowed here")
+		} else {
+			evalErr(ctx, "function %s() does not exist", node.Str)
+		}
 	case QL_TUP:
 		evalErr(ctx, "a tuple is only allowed in comparisons")
 	default:
@@ -204,6 +215,68 @@ func evalCmp(ctx *evalContext, node QLNode) {
 		ok = result != 0
 	}
 	ctx.out = boolValue(ok)
+}
+
+// LIKE, % любой кусок (хоть пустой), _ ровно один символ, \ экранирует следующий
+// ILIKE то же самое без учета регистра
+func evalLike(ctx *evalContext, node QLNode) {
+	eval(ctx, node.Kids[0])
+	text := ctx.out
+	eval(ctx, node.Kids[1])
+	pattern := ctx.out
+	if ctx.err != nil {
+		return
+	}
+	if text.Type != table.TYPE_BYTES || pattern.Type != table.TYPE_BYTES {
+		evalErr(ctx, "operator %s needs text on both sides", opNames[node.Type])
+		return
+	}
+	textStr, patternStr := string(text.Str), string(pattern.Str)
+	if node.Type == QL_ILIKE {
+		textStr, patternStr = strings.ToLower(textStr), strings.ToLower(patternStr)
+	}
+	ctx.out = boolValue(likeMatch([]rune(textStr), []rune(patternStr)))
+}
+
+// по символам, а не по байтам, иначе _ съест половину русской буквы
+// жадно идем вперед, а при несовпадении откатываемся к последнему % и пробуем отдать ему на символ больше
+func likeMatch(text, pattern []rune) bool {
+	textPos, patternPos := 0, 0
+	starPattern, starText := -1, 0 // где был последний % и с какого места текста он начал
+	for textPos < len(text) {
+		if patternPos < len(pattern) {
+			ch := pattern[patternPos]
+			switch {
+			case ch == '%':
+				starPattern, starText = patternPos, textPos
+				patternPos++
+				continue
+			case ch == '_':
+				textPos++
+				patternPos++
+				continue
+			case ch == '\\' && patternPos+1 < len(pattern):
+				if pattern[patternPos+1] == text[textPos] {
+					textPos++
+					patternPos += 2
+					continue
+				}
+			case ch == text[textPos]:
+				textPos++
+				patternPos++
+				continue
+			}
+		}
+		if starPattern < 0 {
+			return false
+		}
+		starText++
+		textPos, patternPos = starText, starPattern+1
+	}
+	for patternPos < len(pattern) && pattern[patternPos] == '%' {
+		patternPos++
+	}
+	return patternPos == len(pattern)
 }
 
 func compareValues(a, b table.Value) int {

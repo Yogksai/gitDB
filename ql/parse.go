@@ -18,23 +18,35 @@ import (
 //	INSERT INTO users (id, name, age) VALUES (1, 'alice', 30), (2, 'bob', 25);
 //	INSERT INTO users VALUES (1, 'alice', 31) ON CONFLICT (id) DO UPDATE SET age = EXCLUDED.age;
 //	SELECT name, age * 2 AS double FROM users WHERE age > 20 ORDER BY age DESC LIMIT 10 OFFSET 5;
+//	SELECT u.name, count(*) FROM users u JOIN orders o ON o.user_id = u.id
+//	  WHERE u.name LIKE 'a%' GROUP BY u.name HAVING count(*) > 1;
+//	CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users, code text UNIQUE);
 //	UPDATE users SET age = age + 1 WHERE id = 1;
 //	DELETE FROM users WHERE age < 18;
 //	BEGIN; ... COMMIT; / ROLLBACK;
 //
 // индекс по WHERE выбирается сам (см planScan), руками ничего указывать не надо
-// чего нет, NULL, join, group by, подзапросы, функции
+// чего нет, NULL (и поэтому LEFT/RIGHT JOIN), подзапросы, DISTINCT, обычные функции вроде lower()
 
 type QLOrder struct {
 	Expr QLNode
 	Desc bool
 }
 
+// FROM a JOIN b ON ... JOIN c ON ...
+type QLFrom struct {
+	Table string
+	Alias string // как таблицу звать в выражениях, по умолчанию ее имя
+	On    QLNode // у первой таблицы, CROSS JOIN и через запятую пусто
+}
+
 type QLSelect struct {
-	Table   string // пусто если без FROM, тогда одна строка (select 1 + 1)
+	From    []QLFrom // пусто если без FROM, тогда одна строка (select 1 + 1)
 	Names   []string
 	Output  []QLNode
 	Where   QLNode
+	GroupBy []QLNode
+	Having  QLNode
 	OrderBy []QLOrder
 	Offset  int64
 	Limit   int64
@@ -74,8 +86,9 @@ type QLCreateTable struct {
 }
 
 type QLCreateIndex struct {
-	Table string
-	Cols  []string
+	Table  string
+	Cols   []string
+	Unique bool
 }
 
 type QLBegin struct{}
@@ -125,7 +138,9 @@ func parseStatement(p *Parser) any {
 	case parseKeyword(p, "create", "index"):
 		return parseCreateIndex(p)
 	case parseKeyword(p, "create", "unique", "index"):
-		fail(p, "UNIQUE indexes are not supported")
+		stmt := parseCreateIndex(p)
+		stmt.Unique = true
+		return stmt
 	case parseKeyword(p, "select"):
 		return parseSelect(p)
 	case parseKeyword(p, "insert", "into"):
@@ -209,6 +224,14 @@ var reserved = []string{
 	"from", "index", "insert", "into", "limit", "not", "null", "offset", "on",
 	"or", "order", "primary", "select", "set", "table", "true", "update",
 	"values", "where", "conflict", "begin", "commit", "rollback",
+	"join", "inner", "left", "right", "full", "outer", "cross", "group", "having",
+	"like", "ilike", "unique", "references", "foreign", "constraint", "distinct",
+}
+
+// следующий символ ch, ничего не съедая
+func peek(p *Parser, ch byte) bool {
+	skipSpace(p)
+	return p.pos < len(p.input) && p.input[p.pos] == ch
 }
 
 // имя как в postgres, без кавычек приводится к нижнему регистру (Users это users),
@@ -284,7 +307,7 @@ func mustNumber(p *Parser) int64 {
 	return num
 }
 
-// строки только в 'одинарных', кавычка внутри пишется двумя ” как в postgres
+// строки только в 'одинарных', кавычка внутри пишется двумя одинарными подряд как в postgres
 // бэкслеш это просто бэкслеш
 func parseString(p *Parser) ([]byte, bool) {
 	skipSpace(p)
@@ -367,6 +390,23 @@ func parseNot(p *Parser) QLNode {
 // длинные операторы раньше коротких, а то от >= съестся только >
 func parseCmp(p *Parser) QLNode {
 	left := parseConcat(p)
+	// a NOT LIKE b это просто NOT (a LIKE b)
+	for _, like := range []struct {
+		words []string
+		code  uint32
+		not   bool
+	}{
+		{[]string{"like"}, QL_LIKE, false}, {[]string{"not", "like"}, QL_LIKE, true},
+		{[]string{"ilike"}, QL_ILIKE, false}, {[]string{"not", "ilike"}, QL_ILIKE, true},
+	} {
+		if parseKeyword(p, like.words...) {
+			node := binop(like.code, left, parseConcat(p))
+			if like.not {
+				node = QLNode{Value: table.Value{Type: QL_NOT}, Kids: []QLNode{node}}
+			}
+			return node
+		}
+	}
 	ops := []string{">=", "<=", "!=", "<>", "=", "<", ">"}
 	codes := []uint32{QL_CMP_GE, QL_CMP_LE, QL_CMP_NE, QL_CMP_NE, QL_CMP_EQ, QL_CMP_LT, QL_CMP_GT}
 	for i, op := range ops {
@@ -429,6 +469,9 @@ func parseAtom(p *Parser) QLNode {
 		fail(p, "NULL is not supported")
 	}
 	if name, ok := parseIdent(p); ok {
+		if peek(p, '(') {
+			return parseCall(p, name)
+		}
 		if parseKeyword(p, ".") {
 			name += "." + mustIdent(p)
 		}
@@ -443,39 +486,64 @@ func parseAtom(p *Parser) QLNode {
 // CREATE TABLE t (
 //
 //	id bigint PRIMARY KEY,
-//	name text NOT NULL,
-//	PRIMARY KEY (a, b) -- или так, в конце
+//	name text NOT NULL UNIQUE,
+//	user_id bigint REFERENCES users,           -- внешний ключ на pk users
+//	PRIMARY KEY (a, b),                         -- или так, отдельной строкой
+//	UNIQUE (a, b),
+//	FOREIGN KEY (x) REFERENCES t (id)
 //
 // )
 //
 // pk переставляем в начало, таблица хранит его первыми колонками
+// UNIQUE становится вторичным индексом с флажком, под внешний ключ индекс добавит сама таблица
 func parseCreateTable(p *Parser) *QLCreateTable {
 	stmt := &QLCreateTable{}
-	stmt.Def.Name = mustIdent(p)
+	def := &stmt.Def
+	def.Name = mustIdent(p)
 	expect(p, "(", "expected (")
 	var cols []string
 	var types []uint32
 	var pkey []string
+	var uniques [][]string
 	setPkey := func(names []string) {
 		if pkey != nil {
 			fail(p, "multiple primary keys are not allowed")
 		}
 		pkey = names
 	}
+	skipConstraintName := func() {
+		if parseKeyword(p, "constraint") {
+			mustIdent(p) // имя ограничения не храним, имена генерим сами как postgres
+		}
+	}
 	for {
-		if parseKeyword(p, "primary", "key") {
+		skipConstraintName()
+		switch {
+		case parseKeyword(p, "primary", "key"):
 			setPkey(parseIdentList(p))
-		} else {
+		case parseKeyword(p, "unique"):
+			uniques = append(uniques, parseIdentList(p))
+		case parseKeyword(p, "foreign", "key"):
+			fkCols := parseIdentList(p)
+			expect(p, "references", "expected REFERENCES")
+			def.ForeignKeys = append(def.ForeignKeys, parseReferences(p, fkCols))
+		default:
 			name := mustIdent(p)
 			cols = append(cols, name)
 			types = append(types, parseType(p))
-			for {
-				if parseKeyword(p, "primary", "key") {
+			for more := true; more; {
+				skipConstraintName()
+				switch {
+				case parseKeyword(p, "primary", "key"):
 					setPkey([]string{name})
-				} else if parseKeyword(p, "not", "null") {
+				case parseKeyword(p, "not", "null"):
 					// и так все not null, NULL у нас нет
-				} else {
-					break
+				case parseKeyword(p, "unique"):
+					uniques = append(uniques, []string{name})
+				case parseKeyword(p, "references"):
+					def.ForeignKeys = append(def.ForeignKeys, parseReferences(p, []string{name}))
+				default:
+					more = false
 				}
 			}
 		}
@@ -495,9 +563,38 @@ func parseCreateTable(p *Parser) *QLCreateTable {
 		cols[i], cols[j] = cols[j], cols[i]
 		types[i], types[j] = types[j], types[i]
 	}
-	stmt.Def.Cols, stmt.Def.Types = cols, types
-	stmt.Def.Indexes = [][]string{pkey}
+	def.Cols, def.Types = cols, types
+	def.Indexes = [][]string{pkey}
+	for _, unique := range uniques {
+		if !slices.Equal(unique, pkey) { // UNIQUE на pk ничего не добавляет
+			def.Indexes = append(def.Indexes, unique)
+		}
+	}
+	if len(def.Indexes) > 1 {
+		def.UniqueCols = make([]int, len(def.Indexes))
+		for i := 1; i < len(def.Indexes); i++ {
+			def.UniqueCols[i] = len(def.Indexes[i])
+		}
+	}
 	return stmt
+}
+
+// REFERENCES t [(cols)] [ON DELETE RESTRICT | NO ACTION]
+// CASCADE и SET NULL не умеем, первому нужна цепочка удалений, второму NULL
+func parseReferences(p *Parser, cols []string) table.ForeignKey {
+	fk := table.ForeignKey{Cols: cols, Table: mustIdent(p)}
+	if peek(p, '(') {
+		fk.RefCols = parseIdentList(p)
+	}
+	for parseKeyword(p, "on") {
+		if !parseKeyword(p, "delete") && !parseKeyword(p, "update") {
+			fail(p, "expected DELETE or UPDATE")
+		}
+		if !parseKeyword(p, "restrict") && !parseKeyword(p, "no", "action") {
+			fail(p, "only RESTRICT and NO ACTION are supported for foreign keys")
+		}
+	}
+	return fk
 }
 
 // у нас всего два типа, все целые это int64, все строки это bytes
@@ -537,10 +634,19 @@ func parseSelect(p *Parser) *QLSelect {
 		parseSelectItem(p, stmt)
 	}
 	if parseKeyword(p, "from") {
-		stmt.Table = mustIdent(p)
+		parseFrom(p, stmt)
 	}
 	if parseKeyword(p, "where") {
 		stmt.Where = parseExpr(p)
+	}
+	if parseKeyword(p, "group", "by") {
+		stmt.GroupBy = []QLNode{parseExpr(p)}
+		for parseKeyword(p, ",") {
+			stmt.GroupBy = append(stmt.GroupBy, parseExpr(p))
+		}
+	}
+	if parseKeyword(p, "having") {
+		stmt.Having = parseExpr(p)
 	}
 	if parseKeyword(p, "order", "by") {
 		for {
@@ -560,9 +666,60 @@ func parseSelect(p *Parser) *QLSelect {
 	return stmt
 }
 
+// FROM a [AS] x JOIN b y ON ... , c CROSS JOIN d
+// LEFT/RIGHT/FULL сразу нафиг, для строки без пары нужен NULL
+func parseFrom(p *Parser, stmt *QLSelect) {
+	stmt.From = []QLFrom{parseFromItem(p)}
+	for {
+		switch {
+		case parseKeyword(p, ","), parseKeyword(p, "cross", "join"):
+			stmt.From = append(stmt.From, parseFromItem(p))
+		case parseKeyword(p, "join"), parseKeyword(p, "inner", "join"):
+			item := parseFromItem(p)
+			expect(p, "on", "expected ON")
+			item.On = parseExpr(p)
+			stmt.From = append(stmt.From, item)
+		case parseKeyword(p, "left"), parseKeyword(p, "right"), parseKeyword(p, "full"):
+			fail(p, "outer joins need NULL, and NULL is not supported")
+		default:
+			return
+		}
+	}
+}
+
+func parseFromItem(p *Parser) QLFrom {
+	item := QLFrom{Table: mustIdent(p)}
+	item.Alias = item.Table
+	if parseKeyword(p, "as") {
+		item.Alias = mustIdent(p)
+	} else if alias, ok := parseIdent(p); ok {
+		item.Alias = alias
+	}
+	return item
+}
+
+// count(*), sum(x), max(a + b)
+func parseCall(p *Parser, name string) QLNode {
+	expect(p, "(", "expected (")
+	call := QLNode{Value: table.Value{Type: QL_CALL, Str: []byte(name)}}
+	switch {
+	case parseKeyword(p, "*"):
+		call.Kids = []QLNode{{Value: table.Value{Type: QL_STAR}}}
+	case parseKeyword(p, "distinct"):
+		fail(p, "DISTINCT in aggregates is not supported")
+	case !peek(p, ')'):
+		call.Kids = []QLNode{parseExpr(p)}
+		for parseKeyword(p, ",") {
+			call.Kids = append(call.Kids, parseExpr(p))
+		}
+	}
+	expect(p, ")", "expected )")
+	return call
+}
+
 // имя колонки результата как в postgres
 //   - AS name или просто name после выражения
-//   - иначе имя колонки если это колонка
+//   - иначе имя колонки если это колонка, имя функции если это вызов
 //   - иначе ?column?
 func parseSelectItem(p *Parser, stmt *QLSelect) {
 	if parseKeyword(p, "*") {
@@ -570,10 +727,22 @@ func parseSelectItem(p *Parser, stmt *QLSelect) {
 		stmt.Output = append(stmt.Output, QLNode{Value: table.Value{Type: QL_STAR}})
 		return
 	}
+	// u.* все колонки одной таблицы
+	saved := p.pos
+	if alias, ok := parseIdent(p); ok && parseKeyword(p, ".") && parseKeyword(p, "*") {
+		stmt.Names = append(stmt.Names, "*")
+		stmt.Output = append(stmt.Output, QLNode{Value: table.Value{Type: QL_STAR, Str: []byte(alias)}})
+		return
+	}
+	p.pos = saved
+
 	expr := parseExpr(p)
 	name := "?column?"
-	if expr.Type == QL_SYM {
+	switch expr.Type {
+	case QL_SYM:
 		name = columnName(string(expr.Str))
+	case QL_CALL:
+		name = string(expr.Str)
 	}
 	if parseKeyword(p, "as") {
 		name = mustIdent(p)
@@ -611,8 +780,7 @@ func parseLimitOffset(p *Parser, stmt *QLSelect) {
 
 func parseInsert(p *Parser) *QLInsert {
 	stmt := &QLInsert{Table: mustIdent(p)}
-	skipSpace(p)
-	if p.pos < len(p.input) && p.input[p.pos] == '(' {
+	if peek(p, '(') {
 		stmt.Names = parseIdentList(p)
 	}
 	expect(p, "values", "expected VALUES")
@@ -632,8 +800,7 @@ func parseInsert(p *Parser) *QLInsert {
 		}
 	}
 	if parseKeyword(p, "on", "conflict") {
-		skipSpace(p)
-		if p.pos < len(p.input) && p.input[p.pos] == '(' {
+		if peek(p, '(') {
 			stmt.ConflictCols = parseIdentList(p)
 		}
 		expect(p, "do", "expected DO")
