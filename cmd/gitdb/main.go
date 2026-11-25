@@ -8,6 +8,7 @@
 //
 // запрос заканчивается на ;, можно писать в несколько строк
 // BEGIN ... COMMIT работает, \q выход
+// \copy users FROM 'users.csv' CSV HEADER загрузить csv, TO выгрузить (см csvio)
 // можно и скормить файл, gitdb my.db < script.sql
 package main
 
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"GitDB/csvio"
 	"GitDB/ql"
 	"GitDB/table"
 )
@@ -38,6 +40,7 @@ func main() {
 
 	interactive := isTerminal(os.Stdin) // из файла приглашение не печатаем
 	input := bufio.NewScanner(os.Stdin)
+	input.Buffer(make([]byte, 64*1024), 16<<20) // по умолчанию строка максимум 64кб, длинный insert не влезет
 	var buf strings.Builder
 	prompt := func() {
 		if !interactive {
@@ -55,8 +58,13 @@ func main() {
 	}
 	for prompt(); input.Scan(); prompt() {
 		line := input.Text()
-		if buf.Len() == 0 && strings.TrimSpace(line) == `\q` {
-			return
+		// \команды как в psql кончаются на конце строки, ; им не нужна
+		if command := strings.TrimSpace(line); buf.Len() == 0 && strings.HasPrefix(command, `\`) {
+			if command == `\q` {
+				return
+			}
+			metaCommand(db, session, command)
+			continue
 		}
 		buf.WriteString(line)
 		buf.WriteByte('\n')
@@ -72,6 +80,52 @@ func main() {
 			printResult(res)
 		}
 	}
+}
+
+func metaCommand(db *table.DB, session *ql.Session, command string) {
+	word, _, _ := strings.Cut(command, " ")
+	if !strings.EqualFold(word, `\copy`) {
+		fmt.Printf("invalid command %s, only \\copy and \\q are supported\n", word)
+		return
+	}
+	// импорт сам коммитит (и пачками может), внутри BEGIN это было бы вранье
+	if session.InTransaction() {
+		fmt.Println("ERROR:  \\copy inside a transaction is not supported, COMMIT or ROLLBACK first")
+		return
+	}
+	count, err := runCopy(db, command)
+	if err != nil {
+		fmt.Println("ERROR: ", err)
+		if count > 0 {
+			fmt.Printf("(%d row(s) were already committed in earlier batches)\n", count)
+		}
+		return
+	}
+	fmt.Printf("COPY %d\n", count)
+}
+
+func runCopy(db *table.DB, command string) (int, error) {
+	cmd, err := csvio.ParseCopy(command)
+	if err != nil {
+		return 0, err
+	}
+	if cmd.From {
+		file, err := os.Open(cmd.File)
+		if err != nil {
+			return 0, err
+		}
+		defer file.Close()
+		return csvio.Import(db, cmd, file)
+	}
+	file, err := os.Create(cmd.File)
+	if err != nil {
+		return 0, err
+	}
+	count, err := csvio.Export(db, cmd, file)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return count, err
 }
 
 // select печатаем табличкой как psql, остальное просто тегом (INSERT 0 2)
