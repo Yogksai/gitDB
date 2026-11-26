@@ -18,6 +18,8 @@
 - unique и foreign key (references), проверяются внутри транзакции
 - импорт и экспорт csv через \copy, как в psql
 - индекс под where выбирается сам
+- explain и explain analyze, план по шагам сверху вниз в порядке выполнения, у шага свое время и полоска,
+  строки итогом а не средним на проход, внизу подсказки какой индекс создать
 - консоль как psql, можно руками а можно скормить файл со скриптом
 - веб морда, консоль и просмотр таблиц в браузере
 
@@ -39,6 +41,27 @@ gitdb=> SELECT * FROM books WHERE year > 1990;
 ----+-------+------
   2 | DDIA  | 2017
 (1 row)
+```
+
+```
+gitdb=> EXPLAIN ANALYZE SELECT count(*) FROM btc a JOIN btc b
+          ON b.ts > a.ts AND b.ts <= a.ts + 600 WHERE a.close = b.close;
+                                      QUERY PLAN
+---------------------------------------------------------------------------------------
+ 1. read btc as a
+    whole table
+    1.7M rows                               558ms    5%  █
+ 2. for each a: read btc as b
+    range on primary key: ts in (a.ts, a.ts + 600]
+    1.7M lookups, 17M rows (~10 per a)      11.6s   94%  ███████████████████
+    keep if a.close = b.close
+    17M -> 7.2M rows (42% kept)
+ 3. compute count(*)
+    1 group                                 206ms    2%  █
+ total 12.3s, read 19M rows, returned 1 row
+
+ hint: a.close = b.close is checked row by row, no index of btc starts with close
+       CREATE INDEX ON btc (close, ts);
 ```
 
 слои, каждый знает только про нижние

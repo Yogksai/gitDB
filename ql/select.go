@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"GitDB/table"
 )
@@ -55,7 +56,8 @@ type selectQuery struct {
 	req     *QLSelect
 	tx      *table.DBTX
 	sources []*source
-	envCols []string // имена всего env, один слайс на все строки
+	envCols []string     // имена всего env, один слайс на все строки
+	stats   *selectStats // только при EXPLAIN ANALYZE
 }
 
 func newSelectQuery(req *QLSelect, tx *table.DBTX) (*selectQuery, error) {
@@ -107,6 +109,9 @@ func (query *selectQuery) source(alias string) *source {
 
 // fn на каждую строку которая прошла ON и WHERE, false значит хватит
 func (query *selectQuery) forEachRow(fn func(env table.Record) (bool, error)) error {
+	if query.stats != nil {
+		fn = query.stats.timeRows(fn)
+	}
 	if len(query.sources) == 0 {
 		// select без from, одна пустая строка
 		ok, err := matches(table.Record{}, query.req.Where)
@@ -125,6 +130,13 @@ func (query *selectQuery) forEachRow(fn func(env table.Record) (bool, error)) er
 func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.Record) (bool, error)) (bool, error) {
 	src := query.sources[level]
 	last := level == len(query.sources)-1
+	var st *levelStats
+	if query.stats != nil {
+		st = &query.stats.levels[level]
+		st.loops++
+		start := time.Now()
+		defer func() { st.dur += time.Since(start) }()
+	}
 	outer := table.Record{Cols: query.envCols[:len(row)], Vals: row}
 	sc := planScan(src.tdef, src.alias, andNodes(src.on, query.req.Where), outer)
 	if err := query.tx.Scan(src.tdef.Name, &sc); err != nil {
@@ -134,6 +146,9 @@ func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.R
 		var rec table.Record
 		if err := sc.Deref(&rec); err != nil {
 			return false, err
+		}
+		if st != nil {
+			st.read++
 		}
 		next := make([]table.Value, 0, len(row)+src.width)
 		next = src.appendBlock(append(next, row...), rec)
@@ -146,6 +161,9 @@ func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.R
 			continue
 		}
 		if !last {
+			if st != nil {
+				st.kept++
+			}
 			more, err := query.loop(level+1, next, fn)
 			if err != nil || !more {
 				return more, err
@@ -157,6 +175,9 @@ func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.R
 				return false, err
 			}
 			continue
+		}
+		if st != nil {
+			st.kept++
 		}
 		more, err := fn(env)
 		if err != nil || !more {
@@ -278,6 +299,14 @@ type selectedRow struct {
 }
 
 func execSelect(req *QLSelect, tx *table.DBTX) (*QLResult, error) {
+	query, err := prepareSelect(req, tx)
+	if err != nil {
+		return nil, err
+	}
+	return query.run()
+}
+
+func prepareSelect(req *QLSelect, tx *table.DBTX) (*selectQuery, error) {
 	query, err := newSelectQuery(req, tx)
 	if err != nil {
 		return nil, err
@@ -288,8 +317,13 @@ func execSelect(req *QLSelect, tx *table.DBTX) (*QLResult, error) {
 	if err := query.checkColumns(); err != nil {
 		return nil, err
 	}
+	return query, nil
+}
 
+func (query *selectQuery) run() (*QLResult, error) {
+	req := query.req
 	var names []string
+	var err error
 	var rows []selectedRow
 	orderBy := req.OrderBy
 	if query.grouped() {
@@ -302,8 +336,12 @@ func execSelect(req *QLSelect, tx *table.DBTX) (*QLResult, error) {
 	}
 
 	if orderBy != nil {
+		start := time.Now()
 		if err := sortRows(orderBy, names, rows); err != nil {
 			return nil, err
+		}
+		if query.stats != nil {
+			query.stats.sortDur = time.Since(start)
 		}
 	}
 	res := &QLResult{Names: names}
@@ -592,6 +630,7 @@ func (query *selectQuery) execGrouped() ([]string, []selectedRow, []QLOrder, err
 		order = append(order, &group{accs: make([]accumulator, len(grp.aggs))})
 	}
 
+	start := time.Now()
 	var rows []selectedRow
 	for _, g := range order {
 		env := table.Record{Cols: slices.Clone(g.env.Cols), Vals: slices.Clone(g.env.Vals)}
@@ -615,6 +654,10 @@ func (query *selectQuery) execGrouped() ([]string, []selectedRow, []QLOrder, err
 			return nil, nil, nil, err
 		}
 		rows = append(rows, selectedRow{env, vals})
+	}
+	if query.stats != nil {
+		query.stats.groups, query.stats.groupsKept = len(order), len(rows)
+		query.stats.groupDur = time.Since(start)
 	}
 	return req.Names, rows, orderBy, nil
 }

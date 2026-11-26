@@ -24,6 +24,7 @@ import (
 //	UPDATE users SET age = age + 1 WHERE id = 1;
 //	DELETE FROM users WHERE age < 18;
 //	BEGIN; ... COMMIT; / ROLLBACK;
+//	EXPLAIN ANALYZE SELECT ...;   план, вывод свой, см explain.go
 //
 // индекс по WHERE выбирается сам (см planScan), руками ничего указывать не надо
 // чего нет, NULL (и поэтому LEFT/RIGHT JOIN), подзапросы, DISTINCT, обычные функции вроде lower()
@@ -91,6 +92,12 @@ type QLCreateIndex struct {
 	Unique bool
 }
 
+// EXPLAIN SELECT ..., EXPLAIN ANALYZE SELECT ..., EXPLAIN (ANALYZE) SELECT ...
+type QLExplain struct {
+	Analyze bool
+	Stmt    any
+}
+
 type QLBegin struct{}
 type QLCommit struct{}
 type QLRollback struct{}
@@ -149,6 +156,17 @@ func parseStatement(p *Parser) any {
 		return parseUpdate(p)
 	case parseKeyword(p, "delete", "from"):
 		return parseDelete(p)
+	case parseKeyword(p, "explain"):
+		analyze := parseKeyword(p, "analyze")
+		if !analyze && parseKeyword(p, "(") {
+			analyze = parseKeyword(p, "analyze")
+			expect(p, ")", "expected ) after EXPLAIN options, only ANALYZE is supported")
+		}
+		stmt := parseStatement(p)
+		if _, nested := stmt.(*QLExplain); nested {
+			fail(p, "EXPLAIN inside EXPLAIN")
+		}
+		return &QLExplain{Analyze: analyze, Stmt: stmt}
 	case parseKeyword(p, "begin"), parseKeyword(p, "start", "transaction"):
 		parseKeyword(p, "transaction")
 		parseKeyword(p, "work")

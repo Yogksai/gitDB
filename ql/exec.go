@@ -264,6 +264,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 			return nil, err
 		}
 		return &QLResult{Tag: "CREATE INDEX"}, nil
+	case *QLExplain:
+		return execExplain(req, tx)
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
