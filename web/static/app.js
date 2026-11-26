@@ -162,7 +162,10 @@ function metaCommand(text) {
     case "\\?":
       print([
         "\\dt          список таблиц",
-        "\\d имя       колонки и индексы таблицы",
+        "\\d имя       колонки, индексы и внешние ключи таблицы",
+        "\\copy t from 'f.csv' csv header   загрузить csv (файл выберешь в окне)",
+        "\\copy t to 'f.csv' csv header     скачать таблицу в csv",
+        "\\copy (select ...) to 'f.csv' csv header   скачать результат запроса",
         "\\?           эта помощь",
         "ctrl+l       очистить экран",
         "↑ ↓          история",
@@ -186,6 +189,9 @@ function metaCommand(text) {
       ));
       print("");
       break;
+    case "\\copy":
+      copyCommand(text);
+      break;
     default:
       print(`invalid command ${command}, try \\? for help`, "error");
   }
@@ -205,8 +211,84 @@ function describe(name) {
   print("Indexes:");
   const pkey = table.columns.filter((c) => c.primary_key).map((c) => c.name);
   print(`    "${table.name}_pkey" PRIMARY KEY (${pkey.join(", ")})`);
-  for (const index of table.indexes) print(`    (${index.join(", ")})`);
+  for (const index of table.indexes) {
+    print(index.unique
+      ? `    "${table.name}_${index.columns.join("_")}_key" UNIQUE (${index.columns.join(", ")})`
+      : `    (${index.columns.join(", ")})`);
+  }
+  if (table.foreign_keys.length) {
+    print("Foreign-key constraints:");
+    for (const fk of table.foreign_keys) {
+      print(`    "${table.name}_${fk.columns.join("_")}_fkey" FOREIGN KEY (${fk.columns.join(", ")}) REFERENCES ${fk.table}(${fk.ref_columns.join(", ")})`);
+    }
+  }
+  const referencedBy = state.tables.filter((t) => t.foreign_keys.some((fk) => fk.table === table.name));
+  if (referencedBy.length) {
+    print("Referenced by:");
+    for (const t of referencedBy) print(`    TABLE "${t.name}"`);
+  }
   print("");
+}
+
+// \copy, файл выбирается в окне браузера, сервер файлы с диска не трогает
+function copyCommand(text) {
+  if (state.inTransaction) {
+    print("ERROR:  \\copy inside a transaction is not supported, COMMIT or ROLLBACK first", "error");
+    return;
+  }
+  // куски в 'кавычках' и (запросе) выкидываем, чтобы from внутри них не запутал
+  const bare = text.replace(/'[^']*'/g, "''");
+  const exporting = /^\\copy\s*\(/i.test(bare) || /\sto\s/i.test(bare);
+  const url = `/api/copy?command=${encodeURIComponent(text)}&session=${encodeURIComponent(state.session)}`;
+  if (exporting) {
+    downloadCopy(url);
+    return;
+  }
+  // окно выбора файла можно открыть только прямо из нажатия клавиши, поэтому тут без await
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = ".csv,text/csv,text/plain";
+  picker.addEventListener("change", () => uploadCopy(url, picker.files[0]));
+  picker.addEventListener("cancel", () => print("отменено", "notice"));
+  print("выбери csv файл...", "notice");
+  picker.click();
+}
+
+async function uploadCopy(url, file) {
+  if (!file) return;
+  try {
+    const response = await fetch(url, { method: "POST", body: file });
+    const data = await response.json();
+    if (data.error) {
+      print("ERROR:  " + data.error, "error");
+      if (data.count > 0) print(`(${data.count} строк уже закоммичено пачками до ошибки)`, "notice");
+    } else {
+      print(data.tag);
+    }
+    await refresh();
+  } catch (err) {
+    print("ERROR:  " + err.message, "error");
+  }
+}
+
+async function downloadCopy(url) {
+  try {
+    const response = await fetch(url);
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({ error: response.statusText }));
+      print("ERROR:  " + data.error, "error");
+      return;
+    }
+    const name = /filename="?([^";]+)"?/.exec(response.headers.get("Content-Disposition") || "")?.[1] || "export.csv";
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(link.href);
+    print(`COPY ${response.headers.get("X-Copy-Count")}`);
+  } catch (err) {
+    print("ERROR:  " + err.message, "error");
+  }
 }
 
 function remember(text) {
@@ -324,17 +406,32 @@ function closeTable() {
 function renderSchema(table) {
   const schema = $("schema");
   schema.textContent = "";
+  // ссылку из одной колонки показываем прямо у колонки, user_id bigint → users
+  const references = {};
+  for (const fk of table.foreign_keys) {
+    if (fk.columns.length === 1) references[fk.columns[0]] = fk.table;
+  }
   table.columns.forEach((column, i) => {
     if (i > 0) schema.append(" · ");
     const span = document.createElement("span");
-    span.textContent = `${column.name} ${column.type}` + (column.primary_key ? " pk" : "");
+    span.textContent = `${column.name} ${column.type}` + (column.primary_key ? " pk" : "") +
+      (references[column.name] ? ` → ${references[column.name]}` : "");
     if (column.primary_key) span.className = "pk";
     schema.append(span);
   });
+  const extra = [];
   if (table.indexes.length) {
+    extra.push("индексы " + table.indexes.map((index) =>
+      (index.unique ? "unique " : "") + `(${index.columns.join(", ")})`).join(" "));
+  }
+  const multiColumn = table.foreign_keys.filter((fk) => fk.columns.length > 1);
+  if (multiColumn.length) {
+    extra.push("ссылки " + multiColumn.map((fk) => `(${fk.columns.join(", ")}) → ${fk.table}`).join(" "));
+  }
+  for (const text of extra) {
     const line = document.createElement("div");
     line.className = "dim";
-    line.textContent = "индексы " + table.indexes.map((index) => `(${index.join(", ")})`).join(" ");
+    line.textContent = text;
     schema.append(line);
   }
   schema.hidden = false;

@@ -23,14 +23,26 @@ type Column struct {
 	PrimaryKey bool   `json:"primary_key"`
 }
 
+type Index struct {
+	Columns []string `json:"columns"`
+	Unique  bool     `json:"unique"`
+}
+
+type ForeignKey struct {
+	Columns    []string `json:"columns"`
+	Table      string   `json:"table"`
+	RefColumns []string `json:"ref_columns"`
+}
+
 type TableInfo struct {
-	Name    string     `json:"name"`
-	Columns []Column   `json:"columns"`
-	Indexes [][]string `json:"indexes"` // только вторичные, pk видно по колонкам
+	Name        string       `json:"name"`
+	Columns     []Column     `json:"columns"`
+	Indexes     []Index      `json:"indexes"` // только вторичные, pk видно по колонкам
+	ForeignKeys []ForeignKey `json:"foreign_keys"`
 }
 
 func tableInfo(tdef *table.TableDef) TableInfo {
-	info := TableInfo{Name: tdef.Name, Indexes: [][]string{}}
+	info := TableInfo{Name: tdef.Name, Indexes: []Index{}, ForeignKeys: []ForeignKey{}}
 	for i, col := range tdef.Cols {
 		typeName := "text"
 		if tdef.Types[i] == table.TYPE_INT64 {
@@ -39,8 +51,15 @@ func tableInfo(tdef *table.TableDef) TableInfo {
 		info.Columns = append(info.Columns, Column{col, typeName, i < tdef.PKeys()})
 	}
 	// к вторичному индексу в конец приклеен pk (см tableDefCheck), юзеру это не надо
-	for _, index := range tdef.Indexes[1:] {
-		info.Indexes = append(info.Indexes, trimPkey(index, tdef.Indexes[0]))
+	for i, index := range tdef.Indexes[1:] {
+		if uniqueLen := tdef.UniqueLen(i + 1); uniqueLen > 0 {
+			info.Indexes = append(info.Indexes, Index{index[:uniqueLen], true})
+		} else {
+			info.Indexes = append(info.Indexes, Index{trimPkey(index, tdef.Indexes[0]), false})
+		}
+	}
+	for _, fk := range tdef.ForeignKeys {
+		info.ForeignKeys = append(info.ForeignKeys, ForeignKey{fk.Cols, fk.Table, fk.RefCols})
 	}
 	return info
 }

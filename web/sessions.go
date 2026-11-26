@@ -70,6 +70,19 @@ func (store *sessionStore) release(entry *sessionEntry) {
 	entry.mu.Unlock()
 }
 
+// открыта ли в сессии транзакция, новую сессию не заводит
+func (store *sessionStore) inTransaction(id string) bool {
+	store.mu.Lock()
+	entry := store.byID[id]
+	store.mu.Unlock()
+	if entry == nil {
+		return false
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	return !entry.closed && entry.session.InTransaction()
+}
+
 // sweep закрывает сессии которые простаивают дольше idle
 // занятые (кто то прямо сейчас выполняет запрос) не трогаем
 func (store *sessionStore) sweep(now time.Time) int {

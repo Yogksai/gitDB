@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -184,5 +185,38 @@ func TestStatic(t *testing.T) {
 	server.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
 	if !bytes.Contains(rec.Body.Bytes(), []byte("app.js")) {
 		t.Fatal("не та страница")
+	}
+}
+
+func TestCopy(t *testing.T) {
+	server, _ := newTestServer(t)
+	query(t, server, "", "create table users (id bigint primary key, name text)")
+	command := func(text string) string { return "/api/copy?command=" + url.QueryEscape(text) }
+
+	csv := "name,id\nalice,1\n\"bob, jr\",2\n"
+	code, out := call(t, server, "POST", command(`\copy users from 'whatever.csv' csv header`), csv)
+	if code != http.StatusOK || out["tag"] != "COPY 2" {
+		t.Fatal(code, out)
+	}
+	_, out = call(t, server, "POST", command(`\copy users from 'x.csv' csv header`), "name,id\ncarol,1\n")
+	if !strings.Contains(fmt.Sprint(out["error"]), "duplicate key") {
+		t.Fatal("дубль:", out)
+	}
+
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, httptest.NewRequest("GET", command(`\copy users to 'dir/users.csv' csv header`), nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "id,name\n1,alice\n2,\"bob, jr\"\n" ||
+		rec.Header().Get("X-Copy-Count") != "2" || !strings.Contains(rec.Header().Get("Content-Disposition"), `filename=users.csv`) {
+		t.Fatal(rec.Code, rec.Body.String(), rec.Header())
+	}
+
+	// не в ту сторону и внутри транзакции нельзя
+	if code, _ := call(t, server, "GET", command(`\copy users from 'x.csv' csv`), ""); code != http.StatusBadRequest {
+		t.Fatal("from через GET:", code)
+	}
+	tab := query(t, server, "", "begin")["session"].(string)
+	code, out = call(t, server, "POST", command(`\copy users from 'x.csv' csv`)+"&session="+tab, "3,dave\n")
+	if code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), "transaction") {
+		t.Fatal("copy внутри транзакции:", code, out)
 	}
 }

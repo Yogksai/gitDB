@@ -33,16 +33,17 @@ func TestListTables(t *testing.T) {
 		t.Fatal("пустая база:", tables, err)
 	}
 	mustExec(t, db, "create table users (id bigint primary key, name text, age int)")
-	mustExec(t, db, "create table books (title text, year int, primary key (title))")
+	mustExec(t, db, "create table books (title text, year int, author bigint references users, primary key (title))")
 	mustExec(t, db, "create index on users (age)")
 	mustExec(t, db, "create index on users (name, id)") // id и так приклеивается, показываем без него
+	mustExec(t, db, "create unique index on users (name)")
 
 	tables, err = ListTables(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprint(tables); got != "[{books [{title text true} {year bigint false}] []} "+
-		"{users [{id bigint true} {name text false} {age bigint false}] [[age] [name]]}]" {
+	if got := fmt.Sprint(tables); got != "[{books [{title text true} {year bigint false} {author bigint false}] [{[author] false}] [{[author] users [id]}]} "+
+		"{users [{id bigint true} {name text false} {age bigint false}] [{[age] false} {[name] false} {[name] true}] []}]" {
 		t.Fatal(got)
 	}
 }

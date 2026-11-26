@@ -14,6 +14,9 @@
   писатели ловят конфликты и повторяют
 - sql как в postgres (его кусок), create table / create index / select / insert / update / delete,
   where, order by, limit/offset, on conflict do nothing / do update, begin/commit/rollback
+- join (inner, cross, через запятую), group by / having, count/sum/min/max/avg, like/ilike
+- unique и foreign key (references), проверяются внутри транзакции
+- импорт и экспорт csv через \copy, как в psql
 - индекс под where выбирается сам
 - консоль как psql, можно руками а можно скормить файл со скриптом
 - веб морда, консоль и просмотр таблиц в браузере
@@ -43,7 +46,8 @@ gitdb=> SELECT * FROM books WHERE year > 1990;
 - `btree` дерево, ноды, split/merge, итератор
 - `kv` файл, mmap, free list, транзакции
 - `table` таблицы, кодирование ключей, индексы, Scanner
-- `ql` парсер и выполнение запросов
+- `ql` парсер и выполнение запросов, join, group by, планировщик
+- `csvio` \copy, csv туда и обратно
 - `cmd/gitdb` консоль
 - `webutil` что нужно только вебу, список таблиц, страницы строк, значения в json
 - `web` http сервер, сессии на каждую вкладку, страница без фреймворков
@@ -68,12 +72,13 @@ git для бд, главная фишка, все на copy-on-write (стар�
 - [ ] большие значения вне ноды (overflow страницы), убрать лимиты 1000/3000 байт
 
 запросы
-- [ ] group by, count/sum/min/max
-- [ ] null
+- [ ] null, а за ним left/right join
 - [ ] drop table, alter table, drop index
-- [ ] join хотя бы самый тупой
-- [ ] in, between, like
+- [ ] in, between, distinct, подзапросы
+- [ ] обычные функции, lower(), length() и тд
+- [ ] on delete cascade для внешних ключей
 - [ ] order by через индекс, сейчас всегда сортирует в памяти
+- [ ] hash join, сейчас join это вложенные циклы (с индексом норм, без индекса квадрат)
 
 остальное
 - [ ] тесты на падение, kill -9 посреди записи и проверить что база жива

@@ -4,23 +4,29 @@
 //	POST /api/query              {sql, session} выполнить sql в сессии вкладки
 //	GET  /api/tables             список таблиц со схемами
 //	GET  /api/tables/{name}      строки таблицы, ?offset=0&limit=50
+//	POST /api/copy?command=...   \copy t FROM, в теле сам csv (файл выбирают в браузере)
+//	GET  /api/copy?command=...   \copy t TO, отдает csv на скачивание
 //
 // таблицы через веб только читаются, менять можно только через консоль (то есть через /api/query)
 // авторизации нет, поэтому по умолчанию слушаем только localhost
 package web
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"GitDB/csvio"
 	"GitDB/ql"
 	"GitDB/table"
 	"GitDB/webutil"
@@ -33,6 +39,7 @@ const (
 	MAX_RESULT_ROWS = 1000    // больше в браузер не отдаем, select * по большой таблице его повесит
 	MAX_PAGE_ROWS   = 500     // для просмотра таблицы
 	MAX_SQL_BYTES   = 1 << 20 // мегабайт sql хватит всем
+	MAX_CSV_BYTES   = 256 << 20
 	SESSION_IDLE    = 10 * time.Minute
 )
 
@@ -58,6 +65,8 @@ func New(db *table.DB) *Server {
 	server.mux.HandleFunc("POST /api/query", server.handleQuery)
 	server.mux.HandleFunc("GET /api/tables", server.handleTables)
 	server.mux.HandleFunc("GET /api/tables/{name}", server.handleTableRows)
+	server.mux.HandleFunc("POST /api/copy", server.handleCopyFrom)
+	server.mux.HandleFunc("GET /api/copy", server.handleCopyTo)
 	go server.sweepLoop()
 	return server
 }
@@ -203,6 +212,65 @@ func (server *Server) handleTableRows(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, _ := webutil.EncodeRows(page.Rows, len(page.Rows))
 	writeJSON(w, http.StatusOK, rowsResponse{page, rows})
+}
+
+// /api/copy
+// файл с диска сервера не читаем и не пишем, иначе любой со страницей открыл бы любой файл
+// имя файла в команде только для скачивания
+
+func (server *Server) parseCopy(r *http.Request, from bool) (*csvio.Copy, error) {
+	cmd, err := csvio.ParseCopy(r.URL.Query().Get("command"))
+	if err != nil {
+		return nil, err
+	}
+	if cmd.From != from {
+		return nil, errors.New("wrong direction for this endpoint")
+	}
+	if server.sessions.inTransaction(r.URL.Query().Get("session")) {
+		return nil, errors.New("\\copy inside a transaction is not supported, COMMIT or ROLLBACK first")
+	}
+	return cmd, nil
+}
+
+type copyResponse struct {
+	Tag   string `json:"tag,omitempty"`
+	Count int    `json:"count"`
+	Error string `json:"error,omitempty"`
+}
+
+func (server *Server) handleCopyFrom(w http.ResponseWriter, r *http.Request) {
+	cmd, err := server.parseCopy(r, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, MAX_CSV_BYTES)
+	count, err := csvio.Import(server.db, cmd, body)
+	if err != nil {
+		// count это сколько уже закоммитили пачками до ошибки
+		writeJSON(w, http.StatusOK, copyResponse{Count: count, Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, copyResponse{Tag: fmt.Sprintf("COPY %d", count), Count: count})
+}
+
+// csv собираем в память целиком, чтобы при ошибке отдать нормальный json, а не обрезанный файл
+func (server *Server) handleCopyTo(w http.ResponseWriter, r *http.Request) {
+	cmd, err := server.parseCopy(r, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	var out bytes.Buffer
+	count, err := csvio.Export(server.db, cmd, &out)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(cmd.File)}))
+	w.Header().Set("X-Copy-Count", strconv.Itoa(count))
+	w.Write(out.Bytes())
 }
 
 func queryInt(r *http.Request, name string, fallback int) (int, error) {
