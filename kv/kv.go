@@ -29,6 +29,8 @@ type KV struct {
 		flushed uint64            // сколько страниц уже в файле
 		nappend uint64            // сколько из updates дописываются в конец
 		updates map[uint64][]byte // все измененные страницы
+		fresh   map[uint64]bool   // страницы дерева выданные в этом обновлении, на диске их еще никто не видел
+		reuse   []uint64          // fresh страницы которые дерево уже выкинуло, их можно отдать сразу
 	}
 	failed bool // прошлое обновление упало, мету надо переписать
 
@@ -87,11 +89,12 @@ func createFileSync(file string) (int, error) {
 func (db *KV) Open() (err error) {
 	db.tree.GetNode = db.pageRead
 	db.tree.NewNode = db.pageAlloc
-	db.tree.DelNode = db.free.PushTail
+	db.tree.DelNode = db.pageFree
 	db.free.get = db.pageRead
 	db.free.new = db.pageAppend
 	db.free.set = db.pageWrite
 	db.page.updates = map[uint64][]byte{}
+	db.page.fresh = map[uint64]bool{}
 
 	fd, err := createFileSync(db.Path)
 	if err != nil {
@@ -206,6 +209,8 @@ func revert(db *KV, meta []byte) {
 	loadMeta(db, meta)
 	db.page.nappend = 0
 	clear(db.page.updates)
+	clear(db.page.fresh)
+	db.page.reuse = db.page.reuse[:0]
 }
 
 // две фазы, сначала ноды + fsync, потом мета + fsync
@@ -288,13 +293,41 @@ func (db *KV) pageAppend(node []byte) uint64 {
 	return ptr
 }
 
-// для дерева, сначала пробуем free list и только если пусто дописываем
+// для дерева, сначала то что выкинули в этом же обновлении, потом free list и только потом дописываем
 func (db *KV) pageAlloc(node []byte) uint64 {
-	if ptr := db.free.PopHead(); ptr != 0 {
-		db.page.updates[ptr] = node
-		return ptr
+	var ptr uint64
+	if last := len(db.page.reuse) - 1; last >= 0 {
+		ptr, db.page.reuse = db.page.reuse[last], db.page.reuse[:last]
+	} else if ptr = db.free.PopHead(); ptr == 0 {
+		ptr = db.pageAppend(node)
 	}
-	return db.pageAppend(node)
+	db.page.updates[ptr] = node
+	db.page.fresh[ptr] = true
+	return ptr
+}
+
+// copy-on-write на каждое изменение делает новые копии узлов до корня, а старые выкидывает
+// если старая копия родилась в этом же обновлении, ее никто кроме нас не видел,
+// ни в одном закоммиченном дереве ее нет, значит можно сразу отдать под следующую копию
+// раньше она шла в free list как все и ждала конца коммита, миллион изменений это миллионы
+// страниц в памяти и в файле (см bigtx_test.go)
+// то что уже лежит на диске идет в free list как раньше, его может читать старая транзакция
+func (db *KV) pageFree(ptr uint64) {
+	if !db.page.fresh[ptr] {
+		db.free.PushTail(ptr)
+		return
+	}
+	delete(db.page.fresh, ptr)
+	db.page.reuse = append(db.page.reuse, ptr)
+}
+
+// fresh страницы которые так и не понадобились, отдаем в free list
+// в updates они остались, так что запишутся вместе со всеми и номера в конце файла не будет дыр
+func (db *KV) releaseReuse() {
+	for _, ptr := range db.page.reuse {
+		db.free.PushTail(ptr)
+	}
+	db.page.reuse = db.page.reuse[:0]
 }
 
 // для free list, ее ноды меняются на месте
@@ -329,6 +362,7 @@ func writePages(db *KV) error {
 	db.page.flushed += db.page.nappend
 	db.page.nappend = 0
 	clear(db.page.updates)
+	clear(db.page.fresh)
 	return nil
 }
 

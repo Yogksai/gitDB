@@ -61,13 +61,21 @@ func (db *KV) Begin(tx *KVTX) {
 	db.ongoing = append(db.ongoing, tx.version)
 
 	// pending живет просто в памяти, номер страницы это индекс+1 (0 значит пустое дерево)
+	// старую копию узла обнуляем, иначе слайс держит каждую копию до конца транзакции
+	// и миллион изменений это десятки гигов (см bigtx_test.go)
+	// номера не переиспользуем, кто полезет по старому номеру получит nil и панику, а не чужой узел
+	// поэтому писать в транзакцию пока по ней идет итератор нельзя, итератор ходит по старым номерам
 	pages := [][]byte(nil)
-	tx.pending.GetNode = func(ptr uint64) []byte { return pages[ptr-1] }
+	tx.pending.GetNode = func(ptr uint64) []byte {
+		node := pages[ptr-1]
+		assert(node != nil)
+		return node
+	}
 	tx.pending.NewNode = func(node []byte) uint64 {
 		pages = append(pages, node)
 		return uint64(len(pages))
 	}
-	tx.pending.DelNode = func(uint64) {} // сборщик мусора разберется
+	tx.pending.DelNode = func(ptr uint64) { pages[ptr-1] = nil }
 }
 
 func (db *KV) Commit(tx *KVTX) error {
@@ -99,6 +107,7 @@ func (db *KV) Commit(tx *KVTX) error {
 			panic("unreachable")
 		}
 	}
+	db.releaseReuse() // до записи, free list тоже меняется и должен попасть на диск
 	db.version++
 	if err := updateOrRevert(db, meta); err != nil {
 		return err
