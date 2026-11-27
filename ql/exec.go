@@ -243,6 +243,23 @@ func execDelete(req *QLDelete, tx *table.DBTX) (*QLResult, error) {
 	return &QLResult{Tag: fmt.Sprintf("DELETE %d", len(rows)), Count: len(rows)}, nil
 }
 
+// DROP TABLE a, b падает целиком если хоть одной нет, IF EXISTS таких просто пропускает
+// порядок важен, сначала дети потом родители, как в postgres без CASCADE
+func execDropTable(req *QLDropTable, tx *table.DBTX) (*QLResult, error) {
+	for _, name := range req.Tables {
+		if table.GetTableDef(tx, name) == nil {
+			if req.IfExists {
+				continue
+			}
+			return nil, fmt.Errorf("table %q does not exist", name)
+		}
+		if err := tx.TableDrop(name); err != nil {
+			return nil, err
+		}
+	}
+	return &QLResult{Tag: "DROP TABLE"}, nil
+}
+
 // выполнить один оператор внутри открытой транзакции
 func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 	switch req := stmt.(type) {
@@ -264,6 +281,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 			return nil, err
 		}
 		return &QLResult{Tag: "CREATE INDEX"}, nil
+	case *QLDropTable:
+		return execDropTable(req, tx)
 	case *QLExplain:
 		return execExplain(req, tx)
 	case *QLBegin, *QLCommit, *QLRollback:

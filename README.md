@@ -12,7 +12,7 @@
 - транзакции, либо все либо ничего
 - параллельные транзакции, читатели работают со снимком и никого не блокируют,
   писатели ловят конфликты и повторяют
-- sql как в postgres (его кусок), create table / create index / select / insert / update / delete,
+- sql как в postgres (его кусок), create table / drop table / create index / select / insert / update / delete,
   where, order by, limit/offset, on conflict do nothing / do update, begin/commit/rollback
 - join (inner, cross, через запятую), group by / having, count/sum/min/max/avg, like/ilike
 - unique и foreign key (references), проверяются внутри транзакции
@@ -93,10 +93,13 @@ git для бд, главная фишка, все на copy-on-write (стар�
 дерево
 - [ ] отдельный формат для внутренних нод, им не нужны значения
 - [ ] большие значения вне ноды (overflow страницы), убрать лимиты 1000/3000 байт
+- [ ] pending в транзакции не отдает старые копии нод (DelNode пустой), поэтому одна огромная транзакция
+  (create index или update на миллионы строк) жрет гигабайты, сейчас спасают только BATCH в \copy
+  и снос пачками в drop table
 
 запросы
 - [ ] null, а за ним left/right join
-- [ ] drop table, alter table, drop index
+- [ ] alter table, drop index
 - [ ] in, between, distinct, подзапросы
 - [ ] обычные функции, lower(), length() и тд
 - [ ] on delete cascade для внешних ключей

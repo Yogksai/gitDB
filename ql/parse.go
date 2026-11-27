@@ -25,6 +25,7 @@ import (
 //	DELETE FROM users WHERE age < 18;
 //	BEGIN; ... COMMIT; / ROLLBACK;
 //	EXPLAIN ANALYZE SELECT ...;   план, вывод свой, см explain.go
+//	DROP TABLE IF EXISTS orders, users;
 //
 // индекс по WHERE выбирается сам (см planScan), руками ничего указывать не надо
 // чего нет, NULL (и поэтому LEFT/RIGHT JOIN), подзапросы, DISTINCT, обычные функции вроде lower()
@@ -92,6 +93,12 @@ type QLCreateIndex struct {
 	Unique bool
 }
 
+// DROP TABLE [IF EXISTS] a, b [RESTRICT], CASCADE нет
+type QLDropTable struct {
+	Tables   []string
+	IfExists bool
+}
+
 // EXPLAIN SELECT ..., EXPLAIN ANALYZE SELECT ..., EXPLAIN (ANALYZE) SELECT ...
 type QLExplain struct {
 	Analyze bool
@@ -156,6 +163,17 @@ func parseStatement(p *Parser) any {
 		return parseUpdate(p)
 	case parseKeyword(p, "delete", "from"):
 		return parseDelete(p)
+	case parseKeyword(p, "drop", "table"):
+		stmt := &QLDropTable{IfExists: parseKeyword(p, "if", "exists")}
+		stmt.Tables = append(stmt.Tables, mustIdent(p))
+		for parseKeyword(p, ",") {
+			stmt.Tables = append(stmt.Tables, mustIdent(p))
+		}
+		if parseKeyword(p, "cascade") {
+			fail(p, "CASCADE is not supported, drop the tables that reference it first")
+		}
+		parseKeyword(p, "restrict")
+		return stmt
 	case parseKeyword(p, "explain"):
 		analyze := parseKeyword(p, "analyze")
 		if !analyze && parseKeyword(p, "(") {

@@ -17,9 +17,17 @@ type DB struct {
 	kv   kv.KV
 }
 
+// если в прошлый раз DROP TABLE не довез мусор, довозим
 func (db *DB) Open() error {
 	db.kv.Path = db.Path
-	return db.kv.Open()
+	if err := db.kv.Open(); err != nil {
+		return err
+	}
+	if err := db.purgeDropped(); err != nil {
+		db.kv.Close()
+		return err
+	}
+	return nil
 }
 
 func (db *DB) Close() error {

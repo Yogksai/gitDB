@@ -8,9 +8,10 @@ import (
 // DBTX транзакция на уровне таблиц, просто обертка над KVTX
 // строка и все ее индексы меняются внутри одной транзакции, так что либо все либо ничего
 type DBTX struct {
-	kv     kv.KVTX
-	db     *DB
-	tables map[string]*TableDef // схемы которые эта транзакция уже читала
+	kv      kv.KVTX
+	db      *DB
+	tables  map[string]*TableDef // схемы которые эта транзакция уже читала
+	dropped bool                 // был DROP TABLE, после коммита вывезти мусор (см drop.go)
 }
 
 func (db *DB) Begin(tx *DBTX) {
@@ -19,8 +20,16 @@ func (db *DB) Begin(tx *DBTX) {
 	db.kv.Begin(&tx.kv)
 }
 
+// после DROP TABLE сносим ключи сразу, ошибка сноса уже не ошибка коммита,
+// таблицы нет, а мусор довезет следующий Open
 func (db *DB) Commit(tx *DBTX) error {
-	return db.kv.Commit(&tx.kv)
+	if err := db.kv.Commit(&tx.kv); err != nil {
+		return err
+	}
+	if tx.dropped {
+		db.purgeDropped()
+	}
+	return nil
 }
 
 func (db *DB) Abort(tx *DBTX) {

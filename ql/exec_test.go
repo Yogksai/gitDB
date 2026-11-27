@@ -255,3 +255,45 @@ func TestSession(t *testing.T) {
 	}
 	session.Close()
 }
+
+func TestDropTable(t *testing.T) {
+	db := shopDB(t)
+	for sql, want := range map[string]string{
+		"drop table nope":          `table "nope" does not exist`,
+		"drop table users":         "cannot drop table users because table orders references it",
+		"drop table users cascade": "CASCADE is not supported",
+		"drop table orders, nope":  `table "nope" does not exist`,
+		"drop table @table":        "syntax error",
+	} {
+		if _, err := Exec(db, sql); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: ошибка %v, надо %q", sql, err, want)
+		}
+	}
+	// orders, nope упал целиком, orders живая
+	if got := rowsString(mustExec(t, db, "select count(*) from orders")); got != "[6]" {
+		t.Fatalf("orders после неудачного drop: %s", got)
+	}
+
+	// внутри транзакции drop откатывается
+	session := NewSession(db)
+	defer session.Close()
+	for _, sql := range []string{"begin", "drop table orders", "rollback"} {
+		if _, err := session.Exec(sql); err != nil {
+			t.Fatal(sql, err)
+		}
+	}
+	if got := rowsString(mustExec(t, db, "select count(*) from orders")); got != "[6]" {
+		t.Fatalf("rollback не вернул orders: %s", got)
+	}
+
+	if res := mustExec(t, db, "drop table if exists nope, orders, users restrict"); res.Tag != "DROP TABLE" {
+		t.Fatal(res.Tag)
+	}
+	if _, err := Exec(db, "select * from users"); err == nil {
+		t.Fatal("users пережила drop")
+	}
+	mustExec(t, db, "create table users (id bigint primary key, name text)")
+	if got := rowsString(mustExec(t, db, "select count(*) from users")); got != "[0]" {
+		t.Fatalf("новая users не пустая: %s", got)
+	}
+}
