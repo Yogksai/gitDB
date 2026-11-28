@@ -73,27 +73,33 @@ func (tdef *TableDef) UniqueLen(i int) int {
 // перед записью строки values, нет ли такого же значения у другой строки
 func checkUnique(tx *DBTX, tdef *TableDef, values []Value) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
-		uniqueLen := tdef.UniqueLen(i)
-		if uniqueLen == 0 {
+		if tdef.UniqueLen(i) == 0 {
 			continue
 		}
-		cols := tdef.Indexes[i][:uniqueLen]
-		prefixVals := make([]Value, uniqueLen)
-		for j, col := range cols {
-			prefixVals[j] = values[slices.Index(tdef.Cols, col)]
+		if err := checkUniqueIndex(tx, tdef, i, values); err != nil {
+			return err
 		}
-		// все ключи индекса которые начинаются с этих значений
-		start := encodeKeyPartial(nil, tdef.Prefixes[i], prefixVals, btree.CMP_GE)
-		end := encodeKeyPartial(nil, tdef.Prefixes[i], prefixVals, btree.CMP_LE)
-		own := indexKey(tdef, i, values) // своя же строка при update это не дубль
-		for iter := tx.kv.Seek(start, btree.CMP_GE, end, btree.CMP_LE); iter.Valid(); iter.Next() {
-			key, _ := iter.Deref()
-			if !btree.CmpOK(key, btree.CMP_LE, end) {
-				break
-			}
-			if !bytes.Equal(key, own) {
-				return &UniqueError{tdef.Name, cols}
-			}
+	}
+	return nil
+}
+
+// один unique индекс, все ключи которые начинаются с тех же значений
+func checkUniqueIndex(tx *DBTX, tdef *TableDef, i int, values []Value) error {
+	cols := tdef.Indexes[i][:tdef.UniqueLen(i)]
+	prefixVals := make([]Value, len(cols))
+	for j, col := range cols {
+		prefixVals[j] = values[slices.Index(tdef.Cols, col)]
+	}
+	start := encodeKeyPartial(nil, tdef.Prefixes[i], prefixVals, btree.CMP_GE)
+	end := encodeKeyPartial(nil, tdef.Prefixes[i], prefixVals, btree.CMP_LE)
+	own := indexKey(tdef, i, values) // своя же строка при update это не дубль
+	for iter := tx.kv.Seek(start, btree.CMP_GE, end, btree.CMP_LE); iter.Valid(); iter.Next() {
+		key, _ := iter.Deref()
+		if !btree.CmpOK(key, btree.CMP_LE, end) {
+			break
+		}
+		if !bytes.Equal(key, own) {
+			return &UniqueError{tdef.Name, cols}
 		}
 	}
 	return nil

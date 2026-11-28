@@ -373,6 +373,50 @@ func saveTableDef(tx *DBTX, tdef *TableDef, mode int) error {
 	return nil
 }
 
+// сколько строк читаем за раз при CREATE INDEX
+var indexBatch = 10000
+
+// уже лежащие строки в новый индекс, пачками
+// раньше сначала собирали все строки таблицы в память, на 6M строк lineitem это гигабайты
+// писать в транзакцию пока по ней идет итератор нельзя (см kv/tx.go), поэтому так:
+// читаем пачку, бросаем итератор, пишем ключи, следующую пачку ищем заново после последнего pk
+// unique проверяем по самому индексу, как при обычной вставке, а не мапой всех значений
+func indexBackfill(tx *DBTX, tdef *TableDef, i int) error {
+	sc := Scanner{Cmp1: btree.CMP_GE, Cmp2: btree.CMP_LE}
+	for {
+		if err := dbScan(tx, tdef, &sc); err != nil {
+			return err
+		}
+		var rows [][]Value
+		for ; sc.Valid() && len(rows) < indexBatch; sc.Next() {
+			var rec Record
+			if err := sc.Deref(&rec); err != nil {
+				return err
+			}
+			rows = append(rows, rec.Vals)
+		}
+		for _, row := range rows {
+			if tdef.UniqueLen(i) > 0 {
+				if err := checkUniqueIndex(tx, tdef, i, row); err != nil {
+					cols := tdef.Indexes[i][:tdef.UniqueLen(i)]
+					return fmt.Errorf("could not create unique index, key (%s) is duplicated", strings.Join(cols, ", "))
+				}
+			}
+			if err := indexAdd(tx, tdef, i, row); err != nil {
+				return err
+			}
+		}
+		if len(rows) < indexBatch {
+			return nil
+		}
+		last := rows[len(rows)-1]
+		sc = Scanner{
+			Cmp1: btree.CMP_GT, Key1: Record{Cols: tdef.Indexes[0], Vals: last[:tdef.PKeys()]},
+			Cmp2: btree.CMP_LE,
+		}
+	}
+}
+
 // IndexNew добавляет вторичный индекс в уже существующую таблицу
 // строки которые уже лежат в таблице надо проиндексировать, иначе индекс будет врать
 // unique значит все колонки cols вместе не повторяются
@@ -401,20 +445,6 @@ func (tx *DBTX) IndexNew(table string, cols []string, unique bool) error {
 		}
 	}
 
-	// сначала собираем все строки, потом пишем ключи индекса
-	var rows [][]Value
-	sc := Scanner{Cmp1: btree.CMP_GE, Cmp2: btree.CMP_LE}
-	if err := tx.Scan(table, &sc); err != nil {
-		return err
-	}
-	for ; sc.Valid(); sc.Next() {
-		var rec Record
-		if err := sc.Deref(&rec); err != nil {
-			return err
-		}
-		rows = append(rows, rec.Vals)
-	}
-
 	prefix, err := allocPrefixes(tx, 1)
 	if err != nil {
 		return err
@@ -433,25 +463,8 @@ func (tx *DBTX) IndexNew(table string, cols []string, unique bool) error {
 		}
 		tdef.UniqueCols = append(tdef.UniqueCols, uniqueLen)
 	}
-	// старые строки уже могут повторяться, тогда unique индекс создать нельзя
-	if unique {
-		seen := map[string]bool{}
-		for _, row := range rows {
-			var vals []Value
-			for _, col := range cols {
-				vals = append(vals, row[slices.Index(tdef.Cols, col)])
-			}
-			key := string(encodeValues(nil, vals))
-			if seen[key] {
-				return fmt.Errorf("could not create unique index, key (%s) is duplicated", strings.Join(cols, ", "))
-			}
-			seen[key] = true
-		}
-	}
-	for _, row := range rows {
-		if err := indexAdd(tx, &tdef, len(tdef.Indexes)-1, row); err != nil {
-			return err
-		}
+	if err := indexBackfill(tx, &tdef, len(tdef.Indexes)-1); err != nil {
+		return err
 	}
 	return saveTableDef(tx, &tdef, btree.MODE_UPDATE_ONLY)
 }

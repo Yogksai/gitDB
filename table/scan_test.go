@@ -3,6 +3,7 @@ package table
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"GitDB/btree"
@@ -201,5 +202,47 @@ func TestIndexNewBackfill(t *testing.T) {
 	sc := &Scanner{Cmp1: btree.CMP_GE, Key1: age(0), Cmp2: btree.CMP_LE, Key2: age(100)}
 	if got := fmt.Sprint(scanIDs(t, db, "users", sc)); got != "[2 3 1]" {
 		t.Fatal("по age:", got)
+	}
+}
+
+// CREATE INDEX читает пачками, на стыке пачек ни одна строка не теряется и не дублируется
+func TestIndexNewBatches(t *testing.T) {
+	old := indexBatch
+	indexBatch = 3
+	defer func() { indexBatch = old }()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	if err := db.TableNew(usersDef()); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 10; i++ { // 10 строк это 3 полные пачки и хвост из одной
+		db.Insert("users", user(i, fmt.Sprint("user", i), 100-i))
+	}
+	if err := db.IndexNew("users", []string{"age"}, false); err != nil {
+		t.Fatal(err)
+	}
+	age := func(n int64) Record { return *(&Record{}).AddInt64("age", n) }
+	sc := &Scanner{Cmp1: btree.CMP_GE, Key1: age(0), Cmp2: btree.CMP_LE, Key2: age(1000)}
+	if got := fmt.Sprint(scanIDs(t, db, "users", sc)); got != "[10 9 8 7 6 5 4 3 2 1]" {
+		t.Fatal("по age:", got)
+	}
+
+	// дубль в разных пачках (строка 1 и строка 9), unique все равно его видит
+	db.Insert("users", user(11, "dup", 99))
+	if err := db.IndexNew("users", []string{"age"}, true); err == nil || !strings.Contains(err.Error(), "duplicated") {
+		t.Fatal("unique с дублем создался:", err)
+	}
+	// ровно 12 строк, это 4 полные пачки, последняя пачка пустая
+	db.Delete("users", idKey(11))
+	db.Insert("users", user(11, "u11", 50))
+	db.Insert("users", user(12, "u12", 51))
+	if err := db.IndexNew("users", []string{"name"}, true); err != nil {
+		t.Fatal(err)
+	}
+	name := func(s string) Record { return *(&Record{}).AddStr("name", []byte(s)) }
+	sc = &Scanner{Cmp1: btree.CMP_GE, Key1: name(""), Cmp2: btree.CMP_LE, Key2: name("zzz")}
+	if got := len(scanIDs(t, db, "users", sc)); got != 12 {
+		t.Fatal("в индексе по name строк:", got)
 	}
 }
