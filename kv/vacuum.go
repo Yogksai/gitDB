@@ -1,0 +1,171 @@
+package kv
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"syscall"
+
+	"GitDB/btree"
+)
+
+// VACUUM, переписать базу в новый файл без мусора
+//
+// файл сам не уменьшается никогда, освобожденные страницы идут в free list и переиспользуются
+// только внутри файла, после большого DROP TABLE файл так и остается толстым
+//
+// что нужно и что нет
+//   - нужно все до чего можно дойти от корней, сейчас корень один (текущее дерево)
+//     когда будут снапшоты и ветки, их корни просто добавятся в roots
+//     общая страница копируется один раз (moved: старый номер -> новый), так история не раздуется
+//   - открытая транзакция читает свой снимок, его страницы могут быть уже в free list
+//     поэтому как в sqlite, пока открыта хоть одна транзакция VACUUM отказывает
+//   - все остальное (free list и то что в нем, недостижимые страницы) в новый файл не идет
+//
+// порядок как у обычной записи
+//  1. страницы в path.vacuum, fsync, мета, fsync
+//  2. rename поверх старого файла, fsync папки
+//
+// вырубили свет до rename, старый файл целый, недописанный .vacuum удалит следующий Open
+// после rename новый файл уже целиком на диске
+// пока идет VACUUM мьютекс держим, новые транзакции ждут
+
+var ErrVacuumBusy = errors.New("cannot VACUUM while other transactions are open, COMMIT or ROLLBACK them first")
+
+type VacuumStats struct {
+	PagesBefore uint64
+	PagesAfter  uint64
+}
+
+func vacuumPath(dbPath string) string {
+	return dbPath + ".vacuum"
+}
+
+func (db *KV) Vacuum() (VacuumStats, error) {
+	db.mutex.Lock()
+	defer db.mutex.Unlock()
+	if len(db.ongoing) > 0 {
+		return VacuumStats{}, ErrVacuumBusy
+	}
+	stats := VacuumStats{PagesBefore: db.page.flushed}
+
+	tmp := vacuumPath(db.Path)
+	os.Remove(tmp) // хвост от прошлого упавшего VACUUM
+	fd, err := createFileSync(tmp)
+	if err != nil {
+		return stats, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			syscall.Close(fd)
+			os.Remove(tmp)
+		}
+	}()
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return stats, fmt.Errorf("lock vacuum file: %w", err)
+	}
+
+	// 0 мета, 1 пустая нода free list (в списке всегда есть хоть одна нода, см readRoot), дальше дерево
+	const FREE_LIST_PAGE = 1
+	copier := pageCopier{db: db, fd: fd, next: 2, moved: map[uint64]uint64{}}
+	root := uint64(0)
+	if db.tree.Root != 0 {
+		if root, err = copier.copy(db.tree.Root); err != nil {
+			return stats, err
+		}
+	}
+	if err := pwriteFull(fd, make([]byte, btree.BTREE_PAGE_SIZE), FREE_LIST_PAGE*btree.BTREE_PAGE_SIZE); err != nil {
+		return stats, err
+	}
+	if err := syscall.Fsync(fd); err != nil {
+		return stats, err
+	}
+	meta := encodeMeta(root, copier.next, FREE_LIST_PAGE, 0, FREE_LIST_PAGE, 0, db.version)
+	if err := pwriteFull(fd, meta, 0); err != nil {
+		return stats, err
+	}
+	if err := syscall.Fsync(fd); err != nil {
+		return stats, err
+	}
+
+	// мапим новый файл до rename, не вышло, значит ничего еще не поменяли
+	// extendMmap мапит db.fd, поэтому fd переключаем до него (иначе замапится старый файл)
+	oldMmap, oldFd := db.mmap, db.fd
+	undo := func() {
+		for _, chunk := range db.mmap.chunks {
+			syscall.Munmap(chunk)
+		}
+		db.mmap, db.fd = oldMmap, oldFd
+	}
+	db.mmap.chunks, db.mmap.total = nil, 0
+	db.fd = fd
+	if err := extendMmap(db, int(copier.next*btree.BTREE_PAGE_SIZE)); err != nil {
+		undo()
+		return stats, err
+	}
+	if err := renameSync(tmp, db.Path); err != nil {
+		undo()
+		return stats, err
+	}
+	done = true
+
+	// дальше только переключаемся, старый файл уже удален из папки
+	// открытых транзакций нет, а строки из страниц таблицы копируют, так что старый mmap никто не держит
+	for _, chunk := range oldMmap.chunks {
+		syscall.Munmap(chunk)
+	}
+	syscall.Close(oldFd) // заодно отпускает flock старого файла, новый уже залочен
+	loadMeta(db, meta)
+	db.page.nappend = 0
+	clear(db.page.updates)
+	clear(db.page.fresh)
+	db.page.reuse = db.page.reuse[:0]
+	db.failed = false
+	db.history = nil // конфликтовать не с кем, все транзакции закрыты
+	db.free.SetMaxSeq()
+	stats.PagesAfter = db.page.flushed
+	return stats, nil
+}
+
+// копия дерева, номера новые и идут подряд
+// родитель получает номер раньше детей, так при обходе по порядку ключей диск идет почти подряд
+type pageCopier struct {
+	db    *KV
+	fd    int
+	next  uint64
+	moved map[uint64]uint64
+}
+
+func (copier *pageCopier) copy(ptr uint64) (uint64, error) {
+	if moved, ok := copier.moved[ptr]; ok {
+		return moved, nil
+	}
+	node := make([]byte, btree.BTREE_PAGE_SIZE)
+	copy(node, copier.db.pageRead(ptr))
+	newPtr := copier.next
+	copier.next++
+	copier.moved[ptr] = newPtr
+	for i, kid := range btree.Kids(node) {
+		newKid, err := copier.copy(kid)
+		if err != nil {
+			return 0, err
+		}
+		btree.SetKid(node, i, newKid)
+	}
+	return newPtr, pwriteFull(copier.fd, node, int64(newPtr*btree.BTREE_PAGE_SIZE))
+}
+
+// rename атомарный, но сама запись о нем в папке тоже должна дойти до диска
+func renameSync(from, to string) error {
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	dirFd, err := syscall.Open(path.Dir(to), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("open directory: %w", err)
+	}
+	defer syscall.Close(dirFd)
+	return syscall.Fsync(dirFd)
+}

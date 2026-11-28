@@ -26,6 +26,7 @@ import (
 //	BEGIN; ... COMMIT; / ROLLBACK;
 //	EXPLAIN ANALYZE SELECT ...;   план, вывод свой, см explain.go
 //	DROP TABLE IF EXISTS orders, users;
+//	VACUUM;   переписать файл без мусора, только вне транзакции
 //
 // индекс по WHERE выбирается сам (см planScan), руками ничего указывать не надо
 // чего нет, NULL (и поэтому LEFT/RIGHT JOIN), подзапросы, DISTINCT, обычные функции вроде lower()
@@ -98,6 +99,9 @@ type QLDropTable struct {
 	Tables   []string
 	IfExists bool
 }
+
+// VACUUM и VACUUM FULL одно и то же, файл переписывается целиком (как VACUUM FULL в postgres)
+type QLVacuum struct{}
 
 // EXPLAIN SELECT ..., EXPLAIN ANALYZE SELECT ..., EXPLAIN (ANALYZE) SELECT ...
 type QLExplain struct {
@@ -174,6 +178,9 @@ func parseStatement(p *Parser) any {
 		}
 		parseKeyword(p, "restrict")
 		return stmt
+	case parseKeyword(p, "vacuum"):
+		parseKeyword(p, "full")
+		return &QLVacuum{}
 	case parseKeyword(p, "explain"):
 		analyze := parseKeyword(p, "analyze")
 		if !analyze && parseKeyword(p, "(") {

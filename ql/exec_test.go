@@ -297,3 +297,34 @@ func TestDropTable(t *testing.T) {
 		t.Fatalf("новая users не пустая: %s", got)
 	}
 }
+
+func TestVacuumSQL(t *testing.T) {
+	db := shopDB(t)
+	mustExec(t, db, "drop table orders")
+	res := mustExec(t, db, "vacuum")
+	if !strings.HasPrefix(res.Tag, "VACUUM ") || !strings.Contains(res.Tag, "MB -> ") {
+		t.Fatal(res.Tag)
+	}
+	if got := rowsString(mustExec(t, db, "select name from users where id = 3")); got != "[carol]" {
+		t.Fatalf("после vacuum users: %s", got)
+	}
+	mustExec(t, db, "vacuum full")
+
+	// внутри своей транзакции нельзя, как в postgres
+	session := NewSession(db)
+	defer session.Close()
+	if _, err := session.Exec("begin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Exec("vacuum"); err == nil || !strings.Contains(err.Error(), "inside a transaction block") {
+		t.Fatal("vacuum в транзакции:", err)
+	}
+	// а пока чужая транзакция открыта, отказ
+	if _, err := Exec(db, "vacuum"); err == nil || !strings.Contains(err.Error(), "other transactions are open") {
+		t.Fatal("vacuum при чужой транзакции:", err)
+	}
+	if _, err := session.Exec("rollback"); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, "vacuum")
+}

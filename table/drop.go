@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"GitDB/btree"
+	"GitDB/kv"
 )
 
 // DROP TABLE в две части, как в нормальных базах
@@ -157,4 +158,12 @@ func deletePrefix(tx *DBTX, prefix uint32, limit int) int {
 		tx.kv.Del(&btree.DeleteReq{Key: key})
 	}
 	return len(keys)
+}
+
+// VACUUM, перед ним довозим мусор от DROP TABLE, иначе недоудаленные ключи переедут в новый файл
+func (db *DB) Vacuum() (kv.VacuumStats, error) {
+	if err := db.purgeDropped(); err != nil {
+		return kv.VacuumStats{}, err
+	}
+	return db.kv.Vacuum()
 }

@@ -21,15 +21,16 @@ const DB_SIG = "GitDBmetaPage003" // старые форматы не читае
 const META_SIZE = 72
 
 func saveMeta(db *KV) []byte {
+	free := &db.free
+	return encodeMeta(db.tree.Root, db.page.flushed, free.headPage, free.headSeq, free.tailPage, free.tailSeq, db.version)
+}
+
+func encodeMeta(root, used, headPage, headSeq, tailPage, tailSeq, version uint64) []byte {
 	var data [META_SIZE]byte
 	copy(data[:16], DB_SIG)
-	binary.LittleEndian.PutUint64(data[16:], db.tree.Root)
-	binary.LittleEndian.PutUint64(data[24:], db.page.flushed)
-	binary.LittleEndian.PutUint64(data[32:], db.free.headPage)
-	binary.LittleEndian.PutUint64(data[40:], db.free.headSeq)
-	binary.LittleEndian.PutUint64(data[48:], db.free.tailPage)
-	binary.LittleEndian.PutUint64(data[56:], db.free.tailSeq)
-	binary.LittleEndian.PutUint64(data[64:], db.version)
+	for i, field := range []uint64{root, used, headPage, headSeq, tailPage, tailSeq, version} {
+		binary.LittleEndian.PutUint64(data[16+8*i:], field)
+	}
 	return data[:]
 }
 

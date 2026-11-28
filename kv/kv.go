@@ -112,6 +112,7 @@ func (db *KV) Open() (err error) {
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("lock database: %w", err)
 	}
+	os.Remove(vacuumPath(db.Path)) // VACUUM упал до rename, старый файл целый, а это мусор
 
 	var stat syscall.Stat_t
 	if err := syscall.Fstat(fd, &stat); err != nil {

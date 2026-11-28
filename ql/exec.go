@@ -285,6 +285,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		return execDropTable(req, tx)
 	case *QLExplain:
 		return execExplain(req, tx)
+	case *QLVacuum:
+		return nil, errors.New("VACUUM cannot run inside a transaction block")
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
@@ -306,7 +308,22 @@ func Exec(db *table.DB, sql string) (*QLResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, ok := stmt.(*QLVacuum); ok {
+		return execVacuum(db)
+	}
 	return execAutocommit(db, stmt)
+}
+
+// VACUUM живет вне транзакций, своя же открытая транзакция ему бы и помешала
+func execVacuum(db *table.DB) (*QLResult, error) {
+	stats, err := db.Vacuum()
+	if err != nil {
+		return nil, err
+	}
+	size := func(pages uint64) string {
+		return fmt.Sprintf("%.1f MB", float64(pages*btree.BTREE_PAGE_SIZE)/1e6) // как ls и finder, не мебибайты
+	}
+	return &QLResult{Tag: fmt.Sprintf("VACUUM %s -> %s", size(stats.PagesBefore), size(stats.PagesAfter))}, nil
 }
 
 // запрос в своей транзакции
@@ -391,6 +408,9 @@ func (s *Session) Exec(sql string) (*QLResult, error) {
 		return &QLResult{Tag: "ROLLBACK"}, nil
 	}
 
+	if _, ok := stmt.(*QLVacuum); ok && s.tx == nil {
+		return execVacuum(s.db)
+	}
 	if s.tx == nil {
 		return execAutocommit(s.db, stmt)
 	}
