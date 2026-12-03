@@ -7,7 +7,7 @@ import (
 	"path"
 	"syscall"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // VACUUM, переписать базу в новый файл без мусора

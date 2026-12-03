@@ -26,10 +26,10 @@ import (
 	"strings"
 	"time"
 
-	"GitDB/csvio"
-	"GitDB/ql"
-	"GitDB/table"
-	"GitDB/webutil"
+	"github.com/Yogksai/gitDB/csvio"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
+	"github.com/Yogksai/gitDB/webutil"
 )
 
 //go:embed static

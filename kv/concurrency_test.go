@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func put(tx *KVTX, key, val string) {

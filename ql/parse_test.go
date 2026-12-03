@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func TestQLNodeString(t *testing.T) {

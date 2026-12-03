@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func planText(t *testing.T, res *QLResult) string {

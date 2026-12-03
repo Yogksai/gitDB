@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // одна транзакция на кучу изменений не должна держать каждую промежуточную копию узла

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // SELECT целиком

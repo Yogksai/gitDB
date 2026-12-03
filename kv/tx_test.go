@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func TestKVTXCommitAbort(t *testing.T) {

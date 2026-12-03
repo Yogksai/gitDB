@@ -20,9 +20,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"GitDB/btree"
-	"GitDB/ql"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/btree"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
 )
 
 type Copy struct {

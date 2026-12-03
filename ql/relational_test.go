@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // магазинчик, на нем гоняем join, group by, like и ограничения

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // сколько ключей лежит под префиксом, прямо в kv

@@ -19,9 +19,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"GitDB/csvio"
-	"GitDB/ql"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/csvio"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func main() {

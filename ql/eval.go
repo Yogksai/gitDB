@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // Вычисление выражений

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func fileSize(t *testing.T, path string) int64 {

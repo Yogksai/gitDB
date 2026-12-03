@@ -3,7 +3,7 @@ package kv
 import (
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func TestLNode(t *testing.T) {

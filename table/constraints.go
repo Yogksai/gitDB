@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // UNIQUE и FOREIGN KEY

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func scanIDs(t *testing.T, db *DB, table string, sc *Scanner) []int64 {

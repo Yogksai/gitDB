@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func newTestServer(t *testing.T) (*Server, *table.DB) {

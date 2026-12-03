@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func evalSQL(t *testing.T, expr string, env table.Record) (table.Value, error) {

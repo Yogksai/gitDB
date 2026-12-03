@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // Кодирование с сохранением порядка

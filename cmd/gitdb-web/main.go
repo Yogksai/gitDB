@@ -18,8 +18,8 @@ import (
 	"syscall"
 	"time"
 
-	"GitDB/table"
-	"GitDB/web"
+	"github.com/Yogksai/gitDB/table"
+	"github.com/Yogksai/gitDB/web"
 )
 
 func main() {

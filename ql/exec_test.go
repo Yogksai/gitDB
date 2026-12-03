@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/btree"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/btree"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func openTestDB(t *testing.T, path string) *table.DB {

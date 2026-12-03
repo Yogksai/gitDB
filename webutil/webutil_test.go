@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"GitDB/ql"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func openDB(t *testing.T) *table.DB {

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"GitDB/ql"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
 )
 
 func TestParseCopy(t *testing.T) {

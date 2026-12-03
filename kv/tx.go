@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sort"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // Параллельные транзакции

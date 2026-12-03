@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // EXPLAIN и EXPLAIN ANALYZE

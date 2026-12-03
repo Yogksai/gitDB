@@ -9,7 +9,7 @@ import (
 	"sync"
 	"syscall"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // KV это ключ-значение поверх btree, которое живет в одном файле

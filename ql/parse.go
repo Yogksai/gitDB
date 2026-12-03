@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // SQL как в postgres, не весь конечно, я не ебанутый, только кусок который реально нужен

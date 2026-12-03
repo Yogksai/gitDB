@@ -3,7 +3,7 @@ package kv
 import (
 	"encoding/binary"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // Free list, список страниц которые можно переиспользовать

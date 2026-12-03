@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 // мета страница, нулевая в файле

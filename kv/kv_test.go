@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"testing"
 
-	"GitDB/btree"
+	"github.com/Yogksai/gitDB/btree"
 )
 
 func openKV(t *testing.T, path string) *KV {

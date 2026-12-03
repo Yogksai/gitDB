@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"GitDB/ql"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/ql"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // каждая вкладка браузера это своя сессия, как отдельное подключение psql

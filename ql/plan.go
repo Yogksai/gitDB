@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"GitDB/btree"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/btree"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // самый тупой планировщик, режем WHERE по AND и ищем куски типа колонка = 5 или колонка > 5

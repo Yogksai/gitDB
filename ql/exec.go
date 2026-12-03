@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
-	"GitDB/btree"
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/btree"
+	"github.com/Yogksai/gitDB/table"
 )
 
 type QLResult struct {

@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"GitDB/btree"
-	"GitDB/kv"
+	"github.com/Yogksai/gitDB/btree"
+	"github.com/Yogksai/gitDB/kv"
 )
 
 // DROP TABLE в две части, как в нормальных базах

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"GitDB/table"
+	"github.com/Yogksai/gitDB/table"
 )
 
 // QLNode узел дерева выражения
