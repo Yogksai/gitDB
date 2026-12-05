@@ -8,7 +8,7 @@ import (
 
 func openDB(t *testing.T, path string) *DB {
 	t.Helper()
-	db := &DB{Path: path}
+	db := &DB{Path: path, NewCommitMode: COMMIT_AUTO}
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}

@@ -112,10 +112,12 @@ func TestKeepCommits(t *testing.T) {
 
 	db.SetKeepCommits(0)
 	db.Insert("users", user(100, "u", 1))
-	if got := len(db.kv.Snapshots()); got != 0 {
-		t.Fatalf("история выключена, а снимков %d", got)
+	// остается только снимок последнего коммита ветки, от него считается незакоммиченное
+	if got := db.kv.Snapshots(); len(got) != 1 || int64(got[0]) != lastCommitID(t, db) {
+		t.Fatalf("история выключена, а снимки %v", got)
 	}
-	if _, _, err := usersAt(t, db, lastCommitID(t, db)); err == nil || !strings.Contains(err.Error(), "history is off") {
+	prev := readLog(t, db)
+	if _, _, err := usersAt(t, db, prev[len(prev)-2].id); err == nil || !strings.Contains(err.Error(), "history is off") {
 		t.Fatalf("при выключенной истории: %v", err)
 	}
 	db.SetKeepCommits(kv.KEEP_ALL)

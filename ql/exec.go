@@ -293,6 +293,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		return nil, errors.New("SHOW needs the database, not a transaction")
 	case *QLCreateBranch, *QLDropBranch, *QLMergeBranch:
 		return nil, errors.New("CREATE/DROP/MERGE BRANCH cannot run inside a transaction block")
+	case *QLCall:
+		return nil, fmt.Errorf("CALL %s cannot run inside a transaction block, COMMIT or ROLLBACK first", req.Name)
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
@@ -345,6 +347,9 @@ func execOutsideTX(db *table.DB, stmt any) (*QLResult, bool, error) {
 			return &QLResult{Tag: "DROP BRANCH"}, true, nil
 		}
 		return &QLResult{Tag: "DROP BRANCH"}, true, db.DropBranch(req.Name)
+	case *QLCall:
+		res, err := execCall(db, req)
+		return res, true, err
 	}
 	return execReadOnly(db, stmt)
 }
@@ -423,9 +428,10 @@ func execAsOf(db *table.DB, commit int64, stmt any) (*QLResult, error) {
 
 const KEEP_SETTING = "gitdb.keep_commits"
 const BRANCH_SETTING = "gitdb.branch"
+const MODE_SETTING = "gitdb.commit_mode"
 
 func checkSetting(name string) error {
-	if name != KEEP_SETTING && name != BRANCH_SETTING {
+	if name != KEEP_SETTING && name != BRANCH_SETTING && name != MODE_SETTING {
 		return fmt.Errorf("unrecognized configuration parameter %q", name)
 	}
 	return nil
@@ -440,6 +446,9 @@ func execSet(db *table.DB, req *QLSet) (*QLResult, error) {
 			return nil, err
 		}
 		return &QLResult{Tag: "SET"}, nil
+	}
+	if req.Name == MODE_SETTING {
+		return &QLResult{Tag: "SET"}, db.SetCommitMode(req.Value)
 	}
 	keep, err := table.ParseKeep(req.Value)
 	if err != nil {
@@ -456,6 +465,9 @@ func execShow(db *table.DB, req *QLShow) (*QLResult, error) {
 		return nil, err
 	}
 	value := db.CurrentBranch()
+	if req.Name == MODE_SETTING {
+		value = db.CommitMode()
+	}
 	if req.Name == KEEP_SETTING {
 		keep, err := db.KeepCommits()
 		if err != nil {

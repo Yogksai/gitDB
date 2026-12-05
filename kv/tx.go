@@ -101,10 +101,11 @@ func (db *KV) begin(tx *KVTX, root uint64, version uint64) {
 func (db *KV) Commit(tx *KVTX) error {
 	db.mutex.Lock()
 	defer db.mutex.Unlock()
-	if tx.pending.Root == 0 {
+	if tx.pending.Root == 0 && tx.onCommit == nil {
 		db.txDone(tx) // ничего не меняли
 		return nil
 	}
+	// pending пустой, но хук есть: ручной коммит (gitdb_commit), данные уже в дереве, он кладет только строку лога
 	if tx.readOnly {
 		db.txDone(tx)
 		return ErrReadOnly
@@ -218,6 +219,12 @@ func rangesOverlap(reads []KeyRange, writes []KeyRange) bool {
 		}
 	}
 	return false
+}
+
+// ReadAll считать что транзакция прочитала все ключи: любой чужой коммит после ее Begin даст ErrConflict
+// для операций над всей базой (ручной коммит, откат), им нужно чтобы под ними ничего не поменялось
+func (tx *KVTX) ReadAll() {
+	tx.reads = append(tx.reads, KeyRange{[]byte{}, bytes.Repeat([]byte{0xff}, 16)})
 }
 
 // самая старая открытая транзакция, историю коммитов для конфликтов режем по ней

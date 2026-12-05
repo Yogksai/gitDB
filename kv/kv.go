@@ -49,6 +49,8 @@ type KV struct {
 	branch    string                   // текущая ветка, ее корень это tree.Root (branch.go)
 	branchPin uint64                   // точка ответвления текущей, 0 значит ни с кем не делит страницы
 	bases     map[branchPair]mergeBase // общая точка каждой пары веток (merge.go)
+	headSnap  uint64                   // снимок последнего коммита текущей ветки, держим всегда
+	settings  map[string]uint64        // настройки сверху (catalog.go)
 	branches  map[string]branchRef     // остальные ветки
 	ghosts    []ghostPin               // точки ответвления удаленных веток, пока их снимки в окне
 }

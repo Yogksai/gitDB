@@ -5,6 +5,9 @@ package web
 //	GET /api/branches            ветки, текущая, голова, точка ответвления
 //	GET /api/commits?branch=x    журнал ветки с конца (по умолчанию текущей)
 //	GET /api/commits/{id}        что поменял коммит: таблицы добавлены/удалены/изменены и строки diff с родителем
+//	GET /api/status              что не закоммичено в текущей ветке, в том же виде что diff коммита, и режим
+//
+// писать (коммит, откат) веб сам не умеет: кнопки кладут CALL в консоль, как merge
 
 import (
 	"errors"
@@ -97,7 +100,44 @@ type tableDiffJSON struct {
 	Added   int           `json:"added"`
 	Removed int           `json:"removed"`
 	Changed int           `json:"changed"`
+	Indexes []string      `json:"indexes"` // create index (year)
 	Error   string        `json:"error,omitempty"`
+}
+
+func encodeDiffs(tables []table.TableDiff) []tableDiffJSON {
+	out := []tableDiffJSON{}
+	for _, diff := range tables {
+		item := tableDiffJSON{Name: diff.Name, Status: diff.Status, Columns: diff.Def.Cols, Rows: []diffRowJSON{}, Total: diff.Total,
+			Added: diff.Added, Removed: diff.Removed, Changed: diff.Changed, Indexes: diff.IndexChanges, Error: diff.Err}
+		if item.Indexes == nil {
+			item.Indexes = []string{}
+		}
+		for _, row := range diff.Rows {
+			cells := make([]webutil.Cell, len(row.Vals))
+			for i, val := range row.Vals {
+				cells[i] = webutil.EncodeCell(val)
+			}
+			item.Rows = append(item.Rows, diffRowJSON{row.Kind, cells})
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (server *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	tables, err := server.db.Status(MAX_DIFF_ROWS)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	head, err := server.db.HeadCommit()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"branch": server.db.CurrentBranch(), "mode": server.db.CommitMode(), "head": head, "tables": encodeDiffs(tables),
+	})
 }
 
 func (server *Server) handleCommitDiff(w http.ResponseWriter, r *http.Request) {
@@ -112,18 +152,5 @@ func (server *Server) handleCommitDiff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err)
 		return
 	}
-	out := []tableDiffJSON{}
-	for _, diff := range tables {
-		item := tableDiffJSON{Name: diff.Name, Status: diff.Status, Columns: diff.Def.Cols, Rows: []diffRowJSON{}, Total: diff.Total,
-			Added: diff.Added, Removed: diff.Removed, Changed: diff.Changed, Error: diff.Err}
-		for _, row := range diff.Rows {
-			cells := make([]webutil.Cell, len(row.Vals))
-			for i, val := range row.Vals {
-				cells[i] = webutil.EncodeCell(val)
-			}
-			item.Rows = append(item.Rows, diffRowJSON{row.Kind, cells})
-		}
-		out = append(out, item)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"commit": encodeCommit(commit), "tables": out})
+	writeJSON(w, http.StatusOK, map[string]any{"commit": encodeCommit(commit), "tables": encodeDiffs(tables)})
 }

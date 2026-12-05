@@ -14,7 +14,9 @@ import (
 
 type DB struct {
 	Path string
-	kv   kv.KV
+	// режим коммитов для новой базы, пусто это manual (workflow.go), у существующей лежит в ней самой
+	NewCommitMode string
+	kv            kv.KV
 }
 
 // если в прошлый раз DROP TABLE не довез мусор, довозим
@@ -25,6 +27,10 @@ func (db *DB) Open() error {
 	}
 	// окно снимков до сноса мусора, снос тоже коммитит и по дороге режет снимки
 	if err := db.loadKeep(); err != nil {
+		db.kv.Close()
+		return err
+	}
+	if err := db.loadCommitMode(); err != nil {
 		db.kv.Close()
 		return err
 	}
@@ -183,7 +189,7 @@ func dbUpdate(tx *DBTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 		return false, err
 	}
 	key := encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])
-	if tdef.hasConstraints() {
+	if tdef.hasConstraints() && !tx.trusted {
 		if mode == btree.MODE_INSERT_ONLY {
 			// строка с таким pk уже есть, вставки не будет, и проверять нечего
 			// (а то вместо "duplicate key" вылезла бы ошибка внешнего ключа)
@@ -228,8 +234,10 @@ func dbDelete(tx *DBTX, tdef *TableDef, rec Record) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := checkChildren(tx, tdef, values[:tdef.PKeys()]); err != nil {
-		return false, err
+	if !tx.trusted {
+		if err := checkChildren(tx, tdef, values[:tdef.PKeys()]); err != nil {
+			return false, err
+		}
 	}
 	req := btree.DeleteReq{Key: encodeKey(nil, tdef.Prefixes[0], values[:tdef.PKeys()])}
 	if !tx.kv.Del(&req) {

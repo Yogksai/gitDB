@@ -132,6 +132,13 @@ type QLMergeBranch struct {
 	Name string
 }
 
+// CALL gitdb_commit('сообщение'), CALL gitdb_restore(57), как процедуры в Dolt
+// COMMIT занят под транзакции, поэтому коммит в историю это процедура
+type QLCall struct {
+	Name string
+	Args []table.Value
+}
+
 // DROP BRANCH [IF EXISTS] test
 type QLDropBranch struct {
 	Name     string
@@ -195,6 +202,11 @@ func parseStatement(p *Parser) any {
 		return &QLCreateBranch{Name: parseBranchName(p)}
 	case parseKeyword(p, "merge", "branch"):
 		return &QLMergeBranch{Name: parseBranchName(p)}
+	case parseKeyword(p, "call"):
+		stmt := &QLCall{Name: mustIdent(p)}
+		expect(p, "(", "expected ( after the procedure name")
+		stmt.Args = parseCallArgs(p)
+		return stmt
 	case parseKeyword(p, "drop", "branch"):
 		stmt := &QLDropBranch{IfExists: parseKeyword(p, "if", "exists")}
 		stmt.Name = parseBranchName(p)
@@ -818,23 +830,30 @@ func parseFrom(p *Parser, stmt *QLSelect) {
 	}
 }
 
+// аргументы после открывающей скобки до закрывающей, только числа и строки
+func parseCallArgs(p *Parser) []table.Value {
+	var args []table.Value
+	for !parseKeyword(p, ")") {
+		if len(args) > 0 {
+			expect(p, ",", "expected , or )")
+		}
+		if num, ok := parseNumber(p); ok {
+			args = append(args, table.Value{Type: table.TYPE_INT64, I64: num})
+		} else if str, ok := parseString(p); ok {
+			args = append(args, table.Value{Type: table.TYPE_BYTES, Str: str})
+		} else {
+			fail(p, "function arguments can only be numbers and strings")
+		}
+	}
+	return args
+}
+
 func parseFromItem(p *Parser) QLFrom {
 	item := QLFrom{Table: mustIdent(p)}
 	item.Alias = item.Table
 	if parseKeyword(p, "(") {
 		item.Call = true
-		for !parseKeyword(p, ")") {
-			if len(item.Args) > 0 {
-				expect(p, ",", "expected , or )")
-			}
-			if num, ok := parseNumber(p); ok {
-				item.Args = append(item.Args, table.Value{Type: table.TYPE_INT64, I64: num})
-			} else if str, ok := parseString(p); ok {
-				item.Args = append(item.Args, table.Value{Type: table.TYPE_BYTES, Str: str})
-			} else {
-				fail(p, "function arguments in FROM can only be numbers and strings")
-			}
-		}
+		item.Args = parseCallArgs(p)
 	}
 	if !item.Call && parseKeyword(p, "as", "of") {
 		item.AsOf = &QLAsOf{}

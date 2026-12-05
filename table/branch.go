@@ -41,7 +41,21 @@ func (db *DB) Checkout(name string) error {
 
 // Merge влить ветку в текущую, пока только fast-forward (kv/merge.go)
 // после него дерево другое, недовезенный мусор DROP TABLE с той ветки довозим, как после checkout
+// незакоммиченное ни в одной из двух веток быть не должно, как git на грязное дерево:
+// fast-forward переносит закоммиченное, а подстановка корня перенесла бы и рабочую копию той ветки
 func (db *DB) Merge(name string) (kv.MergeResult, error) {
+	if !db.HasBranch(name) {
+		return 0, branchError(name, kv.ErrNoBranch)
+	}
+	for _, branch := range []string{db.CurrentBranch(), name} {
+		dirty, err := db.isDirty(branch)
+		if err != nil {
+			return 0, err
+		}
+		if dirty {
+			return 0, fmt.Errorf("branch %q has uncommitted changes, CALL gitdb_commit('message') or CALL gitdb_restore() there first", branch)
+		}
+	}
 	res, err := db.kv.MergeFF(name)
 	if err != nil {
 		return 0, branchError(name, err)

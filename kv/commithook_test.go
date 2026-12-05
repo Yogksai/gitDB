@@ -66,12 +66,17 @@ func TestCommitHookSkipped(t *testing.T) {
 		return []byte("hook"), nil, nil
 	}
 
+	// пустая транзакция с хуком это ручной коммит: данные уже в дереве, хук кладет только свою пару
 	var empty KVTX
 	db.Begin(&empty)
 	empty.SetCommitHook(hook)
 	if err := db.Commit(&empty); err != nil {
 		t.Fatal(err)
 	}
+	if !called {
+		t.Fatal("хук пустой транзакции не позвали")
+	}
+	called = false
 
 	var loser KVTX
 	db.Begin(&loser)
@@ -83,6 +88,6 @@ func TestCommitHookSkipped(t *testing.T) {
 		t.Fatalf("ждали конфликт, получили %v", err)
 	}
 	if called {
-		t.Fatal("хук позвали без изменений или при конфликте")
+		t.Fatal("хук позвали при конфликте")
 	}
 }

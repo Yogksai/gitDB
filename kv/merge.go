@@ -150,6 +150,7 @@ func (db *KV) MergeFF(name string) (MergeResult, error) {
 	}
 	err := db.catalogCommit(func() {
 		db.tree.Root = other.root
+		db.setHeadSnap(other.snap)
 		db.setBase(pairOf(db.branch, name), mergeBase{root: other.root, version: db.version + 1})
 		// текущая теперь ровно name, общее с остальными у них одно
 		for _, y := range db.branchNames() {

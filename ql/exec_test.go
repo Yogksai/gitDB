@@ -12,7 +12,7 @@ import (
 
 func openTestDB(t *testing.T, path string) *table.DB {
 	t.Helper()
-	db := &table.DB{Path: path}
+	db := &table.DB{Path: path, NewCommitMode: table.COMMIT_AUTO}
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}

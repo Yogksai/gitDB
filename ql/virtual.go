@@ -13,7 +13,9 @@ import (
 //	SELECT * FROM gitdb_branches                    ветки
 //	SELECT * FROM gitdb_diff('books', 2, 5)         что поменялось в books между коммитами 2 и 5
 //	SELECT * FROM gitdb_diff('books', 'main', 'test')  или между головами веток, или по hash
-//	SELECT * FROM gitdb_diff('books', 2)            от 2 до головы текущей ветки
+//	SELECT * FROM gitdb_diff('books', 2)            от 2 до рабочей копии текущей ветки
+//	SELECT * FROM gitdb_diff('books', 'HEAD')       что не закоммичено в books, HEAD это последний коммит
+//	SELECT * FROM gitdb_status                      что не закоммичено, по таблицам
 //
 // строки считаются целиком в память один раз, дальше select обходит их как обычную таблицу,
 // так что WHERE, ORDER BY, LIMIT, JOIN работают как всегда. индексов нет, WHERE проверяется на каждой
@@ -21,17 +23,20 @@ import (
 const (
 	VIRTUAL_BRANCHES = "gitdb_branches"
 	VIRTUAL_DIFF     = "gitdb_diff"
+	VIRTUAL_STATUS   = "gitdb_status"
 	DIFF_TYPE_COL    = "diff_type"
 )
 
 func isVirtual(from QLFrom) bool {
-	return from.Call || from.Table == VIRTUAL_BRANCHES
+	return from.Call || from.Table == VIRTUAL_BRANCHES || from.Table == VIRTUAL_STATUS
 }
 
 func virtualTable(tx *table.DBTX, from QLFrom) (*table.TableDef, []table.Record, error) {
 	switch {
 	case from.Table == VIRTUAL_BRANCHES && !from.Call:
 		return branchesTable(tx.DB())
+	case from.Table == VIRTUAL_STATUS && !from.Call:
+		return statusTable(tx.DB())
 	case from.Table == VIRTUAL_DIFF && from.Call:
 		return diffTable(tx.DB(), from.Args)
 	case from.Call:
@@ -84,6 +89,28 @@ func branchesTable(db *table.DB) (*table.TableDef, []table.Record, error) {
 		})
 	}
 	return TDEF_BRANCHES, rows, nil
+}
+
+var TDEF_STATUS = &table.TableDef{
+	Name:  VIRTUAL_STATUS,
+	Cols:  []string{"table_name", "status", "rows_added", "rows_changed", "rows_removed", "schema"},
+	Types: []uint32{table.TYPE_BYTES, table.TYPE_BYTES, table.TYPE_INT64, table.TYPE_INT64, table.TYPE_INT64, table.TYPE_BYTES},
+}
+
+// status: added (таблицу создали), removed (удалили), changed; schema: новые индексы
+func statusTable(db *table.DB) (*table.TableDef, []table.Record, error) {
+	diffs, err := db.Status(0)
+	if err != nil {
+		return nil, nil, err
+	}
+	var rows []table.Record
+	for _, diff := range diffs {
+		rows = append(rows, table.Record{Cols: TDEF_STATUS.Cols, Vals: []table.Value{
+			str(diff.Name), str(diff.Status), i64(int64(diff.Added)), i64(int64(diff.Changed)), i64(int64(diff.Removed)),
+			str(strings.Join(diff.IndexChanges, ", ")),
+		}})
+	}
+	return TDEF_STATUS, rows, nil
 }
 
 func diffRef(arg table.Value) table.Ref {

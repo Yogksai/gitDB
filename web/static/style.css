@@ -100,6 +100,24 @@ section:last-child { border-right: none; }
 #detail h3 { font: inherit; color: var(--bright); margin: 14px 0 4px; }
 #detail .error { color: var(--error); }
 #detail .actions { display: flex; gap: 16px; margin: 8px 0 12px; }
+
+/* незакоммиченное: сверху вкладки коммитов и форма коммита в середине */
+.status { padding: 6px 12px; border-bottom: 1px solid var(--line); }
+.status.dirty { cursor: pointer; }
+.status.dirty:hover, .status.active { background: var(--panel); }
+.status .head { color: var(--warn); }
+.status .tables { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab .dot { color: var(--warn); }
+.commit-form { display: flex; gap: 8px; margin: 8px 0 4px; }
+.commit-form input {
+  flex: 1;
+  background: var(--panel);
+  color: var(--bright);
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  font: inherit;
+}
+.commit-form input:focus { outline: none; border-color: var(--accent); }
 .add, .plus { color: var(--accent); }
 .del, .minus { color: var(--error); }
 .mod { color: var(--warn); }
@@ -180,7 +198,7 @@ button.link:disabled { color: var(--dim); cursor: default; }
   font: inherit;
   padding: 0;
 }
-#run {
+#run, .commit-form button {
   background: var(--accent);
   color: var(--bg);
   border: none;

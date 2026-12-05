@@ -31,12 +31,34 @@ func snapKey(version uint64) []byte {
 	return binary.BigEndian.AppendUint64(nil, version)
 }
 
-// оставить последние keep
-func cutWindow(versions []uint64, keep int) []uint64 {
+// оставить последние keep и снимки последних коммитов веток (heads), их держим всегда:
+// от них считается что не закоммичено и на них откатывается gitdb_restore(). окно общее на все ветки,
+// и без этого десяток коммитов в test выталкивал бы последний коммит main
+func cutWindow(versions []uint64, keep int, heads []uint64) []uint64 {
 	if keep == KEEP_ALL || len(versions) <= keep {
 		return versions
 	}
-	return slices.Delete(versions, 0, len(versions)-keep)
+	cut := len(versions) - keep
+	return slices.DeleteFunc(versions, func(version uint64) bool {
+		if cut <= 0 {
+			return false
+		}
+		cut--
+		return !slices.Contains(heads, version)
+	})
+}
+
+// снимки последних коммитов всех веток
+func (db *KV) heads() []uint64 {
+	heads := []uint64{db.headSnap}
+	for _, ref := range db.branches {
+		heads = append(heads, ref.snap)
+	}
+	return heads
+}
+
+func (db *KV) cutSnapshots() {
+	db.snapshots = cutWindow(db.snapshots, db.keep, db.heads())
 }
 
 // SetKeep сколько последних снимков хранить, 0 ни одного, KEEP_ALL все, только в памяти
@@ -46,7 +68,7 @@ func (db *KV) SetKeep(keep int) {
 	db.mutex.Lock()
 	defer db.mutex.Unlock()
 	db.keep = keep
-	db.snapshots = cutWindow(db.snapshots, keep)
+	db.cutSnapshots()
 }
 
 // Snapshots версии которые сейчас можно открыть через BeginAt, копия
@@ -57,12 +79,12 @@ func (db *KV) Snapshots() []uint64 {
 }
 
 // в Commit после того как pending влили, корень основного дерева это уже новая версия
+// снимок пишем даже при keep 0: это теперь последний коммит ветки, его держим всегда (cutWindow)
 func addSnapshot(db *KV, version uint64) {
-	if db.keep == 0 {
-		return
-	}
 	db.catalog.Insert(snapKey(version), putU64s(db.tree.Root))
-	db.snapshots = cutWindow(append(db.snapshots, version), db.keep)
+	db.snapshots = append(db.snapshots, version)
+	db.setHeadSnap(version)
+	db.cutSnapshots()
 }
 
 // корень версии, если она еще в окне

@@ -52,7 +52,7 @@ func TestParseCopy(t *testing.T) {
 
 func openDB(t *testing.T) *table.DB {
 	t.Helper()
-	db := &table.DB{Path: filepath.Join(t.TempDir(), "test.db")}
+	db := &table.DB{Path: filepath.Join(t.TempDir(), "test.db"), NewCommitMode: table.COMMIT_AUTO}
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestExportRoundTrip(t *testing.T) {
 	}
 
 	// что выгрузили, то и загрузится обратно один в один
-	copyDB := &table.DB{Path: filepath.Join(t.TempDir(), "copy.db")}
+	copyDB := &table.DB{Path: filepath.Join(t.TempDir(), "copy.db"), NewCommitMode: table.COMMIT_AUTO}
 	copyDB.Open()
 	defer copyDB.Close()
 	ql.Exec(copyDB, "create table users (id bigint primary key, name text, city text)")

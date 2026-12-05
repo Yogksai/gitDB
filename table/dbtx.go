@@ -8,12 +8,15 @@ import (
 // DBTX транзакция на уровне таблиц, просто обертка над KVTX
 // строка и все ее индексы меняются внутри одной транзакции, так что либо все либо ничего
 type DBTX struct {
-	kv      kv.KVTX
-	db      *DB
-	tables  map[string]*TableDef // схемы которые эта транзакция уже читала
-	dropped bool                 // был DROP TABLE, после коммита вывезти мусор (см drop.go)
-	changes []*tableChanges      // что поменяли в каких таблицах, уйдет в gitdb_log (см commits.go)
-	message string               // сообщение коммита, обычно сами запросы
+	kv       kv.KVTX
+	db       *DB
+	tables   map[string]*TableDef // схемы которые эта транзакция уже читала
+	dropped  bool                 // был DROP TABLE, после коммита вывезти мусор (см drop.go)
+	changes  []*tableChanges      // что поменяли в каких таблицах, уйдет в gitdb_log (см commits.go)
+	message  string               // сообщение коммита, обычно сами запросы
+	explicit bool                 // ручной коммит (gitdb_commit), хук ставим в любом режиме
+	commitID int64                // id коммита в логе, ставит хук
+	trusted  bool                 // откат: итог равен корректному коммиту, UNIQUE и FK не проверяем (restore.go)
 }
 
 // tx могут переиспользовать (csv импорт пачками), так что все поля с нуля,

@@ -1,8 +1,10 @@
 package table
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/Yogksai/gitDB/btree"
 	"github.com/Yogksai/gitDB/kv"
@@ -31,11 +33,24 @@ func (ref Ref) String() string {
 	return fmt.Sprint(ref.Commit)
 }
 
+// HEAD последний коммит текущей ветки, как в git
+const REF_HEAD = "HEAD"
+
 // транзакция только на чтение на этой версии
-// строка это сначала ветка (точное имя), потом начало hash
+// строка это HEAD, потом ветка (точное имя), потом начало hash
 func (db *DB) beginRef(tx *DBTX, ref Ref) error {
 	if ref.Name == "" {
 		return db.BeginAt(tx, ref.Commit)
+	}
+	if strings.EqualFold(ref.Name, REF_HEAD) {
+		head, err := db.HeadCommit()
+		if err != nil {
+			return err
+		}
+		if head == 0 {
+			return errors.New("HEAD: the current branch has no commits yet")
+		}
+		return db.BeginAt(tx, head)
 	}
 	if db.HasBranch(ref.Name) {
 		return db.BeginBranch(tx, ref.Name)
@@ -100,6 +115,7 @@ type TableDiff struct {
 	Err    string    // колонки поменялись, строки не сравнить
 	// сколько ключей добавили, удалили, поменяли (поменянный это пара before/after)
 	Added, Removed, Changed int
+	IndexChanges            []string // create index (year), drop index (при откате), строк от этого не меняется
 }
 
 // diff одной таблицы, from nil значит пустая база (до первого коммита)
@@ -122,6 +138,8 @@ func diffTX(txFrom, txTo *DBTX, name string, limit int) (TableDiff, error) {
 	case !slices.Equal(tdefFrom.Cols, tdefTo.Cols) || !slices.Equal(tdefFrom.Types, tdefTo.Types):
 		diff.Err = "has different columns"
 		return diff, nil
+	default:
+		diff.IndexChanges = indexChanges(tdefFrom, tdefTo)
 	}
 	tdef := diff.Def
 	if isSystemTable(tdef) && tdef != TDEF_COMMIT {
@@ -212,30 +230,8 @@ func (db *DB) CommitDiff(id int64, limit int) (Record, []TableDiff, error) {
 		defer db.Abort(txFrom)
 	}
 
-	names, err := tableNames(&txTo)
-	if err != nil {
-		return *commit, nil, err
-	}
-	if txFrom != nil {
-		old, err := tableNames(txFrom)
-		if err != nil {
-			return *commit, nil, err
-		}
-		names = append(names, old...)
-		slices.Sort(names)
-		names = slices.Compact(names)
-	}
-	var tables []TableDiff
-	for _, name := range names {
-		diff, err := diffTX(txFrom, &txTo, name, limit)
-		if err != nil {
-			return *commit, nil, err
-		}
-		if diff.Status != TABLE_CHANGED || diff.Total > 0 || diff.Err != "" {
-			tables = append(tables, diff)
-		}
-	}
-	return *commit, tables, nil
+	tables, err := diffAll(txFrom, &txTo, limit, false)
+	return *commit, tables, err
 }
 
 // CommitLog журнал ветки с конца, не больше limit

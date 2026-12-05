@@ -83,3 +83,25 @@ func TestHistoryAPI(t *testing.T) {
 		t.Fatalf("нет коммита: %d", code)
 	}
 }
+
+func TestStatusAPI(t *testing.T) {
+	server, db := newTestServer(t)
+	if err := db.SetCommitMode("manual"); err != nil {
+		t.Fatal(err)
+	}
+	query(t, server, "", `create table kv (k bigint primary key, v text); insert into kv values (1, 'a');`)
+	_, status := call(t, server, "GET", "/api/status", "")
+	if status["mode"] != "manual" || status["head"] != float64(0) || fmt.Sprint(status["tables"]) == "[]" {
+		t.Fatalf("статус %v", status)
+	}
+	tables := status["tables"].([]any)
+	first := tables[0].(map[string]any)
+	if len(tables) != 1 || first["name"] != "kv" || first["status"] != "added" || first["added"] != float64(1) {
+		t.Fatalf("таблицы %v", tables)
+	}
+	query(t, server, "", `call gitdb_commit('kv')`)
+	_, status = call(t, server, "GET", "/api/status", "")
+	if fmt.Sprint(status["tables"]) != "[]" || status["head"] == float64(0) {
+		t.Fatalf("после коммита %v", status)
+	}
+}

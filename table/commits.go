@@ -140,10 +140,11 @@ func clip(text string, limit int) string {
 	return text[:cut] + "..."
 }
 
-// ставим хук если транзакция поменяла юзерские таблицы, иначе коммита в логе нет
+// ставим хук если это ручной коммит, или режим auto и транзакция поменяла юзерские таблицы,
+// иначе коммита в логе нет (в manual изменения копятся в рабочей копии, см workflow.go)
 // все что можно посчитать заранее считаем тут, под мьютексом только родитель и хеш
 func (db *DB) prepareCommit(tx *DBTX) {
-	if len(tx.changes) == 0 {
+	if !tx.explicit && (len(tx.changes) == 0 || db.CommitMode() == COMMIT_MANUAL) {
 		return
 	}
 	var added, updated, deleted int64
@@ -172,6 +173,7 @@ func (db *DB) prepareCommit(tx *DBTX) {
 			{Type: TYPE_BYTES, Str: []byte(changes)},
 		}
 		key := encodeKey(nil, TDEF_COMMIT.Prefixes[0], vals[:1])
+		tx.commitID = id
 		return key, encodeValues(nil, vals[1:]), nil
 	})
 }

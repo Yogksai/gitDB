@@ -11,7 +11,7 @@ import (
 
 func openDB(t *testing.T) *table.DB {
 	t.Helper()
-	db := &table.DB{Path: filepath.Join(t.TempDir(), "test.db")}
+	db := &table.DB{Path: filepath.Join(t.TempDir(), "test.db"), NewCommitMode: table.COMMIT_AUTO}
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}

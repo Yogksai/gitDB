@@ -38,6 +38,7 @@ import (
 type branchRef struct {
 	root uint64
 	pin  uint64
+	snap uint64 // снимок последнего коммита ветки, 0 коммитов нет
 }
 
 type ghostPin struct {
@@ -71,7 +72,8 @@ func (db *KV) branchesPin() uint64 {
 }
 
 func checkBranchName(name string) error {
-	if name == "" || len(name) > 100 || strings.ContainsAny(name, " \t\n'\"\x00") {
+	// HEAD занят: так в gitdb_diff и gitdb_restore зовут последний коммит текущей ветки
+	if name == "" || len(name) > 100 || strings.ContainsAny(name, " \t\n'\"\x00") || strings.EqualFold(name, "HEAD") {
 		return fmt.Errorf("bad branch name %q", name)
 	}
 	return nil
@@ -100,7 +102,7 @@ func (db *KV) CreateBranch(name string) error {
 		pin = db.version + 1
 	}
 	return db.catalogCommit(func() {
-		db.putBranch(name, branchRef{root: db.tree.Root, pin: pin})
+		db.putBranch(name, branchRef{root: db.tree.Root, pin: pin, snap: db.headSnap})
 		db.forkBases(name)
 	})
 }
@@ -144,11 +146,12 @@ func (db *KV) Checkout(name string) error {
 		return ErrCheckoutBusy
 	}
 	return db.catalogCommit(func() {
-		db.putBranch(db.branch, branchRef{root: db.tree.Root, pin: db.branchPin})
+		db.putBranch(db.branch, branchRef{root: db.tree.Root, pin: db.branchPin, snap: db.headSnap})
 		delete(db.branches, name)
 		db.catalog.Delete(branchKey(name))
 		db.branch, db.branchPin = name, target.pin
 		db.catalog.Insert([]byte{CATALOG_HEAD}, append(putU64s(target.pin), name...))
+		db.setHeadSnap(target.snap)
 		db.tree.Root = target.root
 	})
 }
@@ -156,7 +159,30 @@ func (db *KV) Checkout(name string) error {
 // не текущая ветка, в память и в каталог
 func (db *KV) putBranch(name string, ref branchRef) {
 	db.branches[name] = ref
-	db.catalog.Insert(branchKey(name), putU64s(ref.root, ref.pin))
+	db.catalog.Insert(branchKey(name), putU64s(ref.root, ref.pin, ref.snap))
+}
+
+func (db *KV) setHeadSnap(version uint64) {
+	db.headSnap = version
+	if version == 0 {
+		db.catalog.Delete([]byte{CATALOG_HEAD_SNAP})
+	} else {
+		db.catalog.Insert([]byte{CATALOG_HEAD_SNAP}, putU64s(version))
+	}
+}
+
+// HeadSnapshot снимок последнего коммита ветки (версия, от нее считается что не закоммичено), 0 если коммитов нет
+func (db *KV) HeadSnapshot(name string) (uint64, error) {
+	db.mutex.Lock()
+	defer db.mutex.Unlock()
+	if name == db.branch {
+		return db.headSnap, nil
+	}
+	ref, ok := db.branches[name]
+	if !ok {
+		return 0, ErrNoBranch
+	}
+	return ref.snap, nil
 }
 
 type BranchInfo struct {
@@ -205,8 +231,8 @@ func (db *KV) BeginBranch(tx *KVTX, name string) error {
 }
 
 // DiffTX что поменялось между закоммиченными деревьями двух транзакций в ключах с префиксом
+// pending не смотрим: откат пишет в транзакцию прямо по ходу обхода, а сравнивает то, что было на Begin
 // транзакции открыты, значит их страницы живы все время обхода
 func DiffTX(a, b *KVTX, prefixA, prefixB []byte, fn func(key, oldVal, newVal []byte) error) (btree.DiffStats, error) {
-	assert(a.pending.Root == 0 && b.pending.Root == 0)
 	return btree.Diff(&a.snapshot, &b.snapshot, prefixA, prefixB, fn)
 }

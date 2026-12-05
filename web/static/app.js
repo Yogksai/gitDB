@@ -141,6 +141,7 @@ async function run() {
         print(formatTable(result.columns, result.rows || []));
         if (result.truncated) print("(показаны первые строки, остальные обрезаны, добавь LIMIT)", "notice");
         print("");
+        if (result.tag === "CALL") changed = true; // gitdb_commit и gitdb_restore отвечают строкой, но меняют базу
       } else {
         print(result.tag);
         changed = true;
@@ -177,6 +178,12 @@ function metaCommand(text) {
         "merge branch test;   влить test в текущую (пока только fast-forward)",
         "select * from gitdb_diff('books', 'main', 'test');   что отличается",
         "delete from gitdb_log where id < 500;   почистить историю коммитов",
+        "",
+        "select * from gitdb_status;   что не закоммичено (построчно: gitdb_diff('books', 'HEAD'))",
+        "call gitdb_commit('сообщение');   закоммитить",
+        "call gitdb_restore();   выкинуть незакоммиченное",
+        "call gitdb_restore('a1b2c3d4');   данные как в коммите (id, hash или ветка)",
+        "set gitdb.commit_mode = auto;   коммит на каждую транзакцию (manual: только руками)",
         "",
         "таблицы, коммиты и ветки слева только для чтения, менять через sql тут",
       ].join("\n"));
@@ -387,6 +394,7 @@ async function openTable(name, offset) {
   state.current = name;
   state.offset = offset;
   state.detail = null;
+  $("status").classList.remove("active");
   showView("table");
   for (const li of $("table-list").children) li.classList.toggle("active", li.textContent === name);
 
@@ -477,9 +485,16 @@ async function refresh() {
   try {
     await loadTables();
     await loadBranches();
+    await loadStatus();
     await loadCommits();
     if (state.current) await openTable(state.current, state.offset);
     else if (state.detail?.kind === "branch") await openBranch(state.detail.name);
+    else if (state.detail?.kind === "status") {
+      // закоммитили из формы: показываем сам новый коммит
+      const first = $("commit-list").firstElementChild;
+      if (state.status.tables.length === 0 && first) await openCommit(Number(first.dataset.id));
+      else openStatus();
+    }
   } catch (err) {
     print("ERROR:  " + err.message, "error");
   }
@@ -522,11 +537,12 @@ function plural(n, one, few, many) {
 
 // коммиты текущей ветки
 
+// главный ярлык hash, как в git: id это версия kv, в manual он прыгает (1, 57, 130)
 function commitItem(commit, onClick) {
   const li = el("li", "commit");
   li.dataset.id = commit.id;
   const head = el("div");
-  head.append(el("span", "", `${commit.id} `), el("span", "dim", commit.hash.slice(0, 8)));
+  head.append(el("span", "", `${commit.hash.slice(0, 8)} `), el("span", "dim", `${commit.id}`));
   const counts = [];
   if (commit.rows_added) counts.push(el("span", "plus", ` +${commit.rows_added}`));
   if (commit.rows_updated) counts.push(el("span", "mod", ` ~${commit.rows_updated}`));
@@ -554,10 +570,103 @@ function markActive(listId, match) {
   for (const li of $(listId).children) li.classList.toggle("active", match(li));
 }
 
+// незакоммиченное в текущей ветке
+
+function changeCounts(item) {
+  const counts = [];
+  if (item.added) counts.push(el("span", "plus", ` +${item.added}`));
+  if (item.changed) counts.push(el("span", "mod", ` ~${item.changed}`));
+  if (item.removed) counts.push(el("span", "minus", ` -${item.removed}`));
+  return counts;
+}
+
+async function loadStatus() {
+  state.status = await api("/api/status");
+  const { tables, mode } = state.status;
+  const box = $("status");
+  box.textContent = "";
+  box.classList.toggle("dirty", tables.length > 0);
+  box.classList.toggle("active", state.detail?.kind === "status");
+  const tab = document.querySelector('.tab[data-tab="commits"]');
+  tab.textContent = "коммиты";
+  if (tables.length === 0) {
+    box.append(el("div", "dim", `все закоммичено · ${mode}`));
+    return;
+  }
+  tab.append(el("span", "dot", " •"));
+  box.append(el("div", "head", `● не закоммичено · ${plural(tables.length, "таблица", "таблицы", "таблиц")}`));
+  const line = el("div", "tables");
+  for (const table of tables) {
+    const mark = { added: "+", removed: "-", changed: "" }[table.status];
+    line.append(el("span", "", ` ${mark}${table.name}`), ...changeCounts(table));
+  }
+  box.append(line);
+}
+
+$("status").addEventListener("click", () => {
+  if (state.status?.tables.length) openStatus();
+});
+
+function sqlString(text) {
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
+// что не закоммичено, построчно, форма коммита и кнопка выкинуть
+function openStatus() {
+  const { tables, mode, branch, head } = state.status;
+  state.current = null;
+  state.detail = { kind: "status" };
+  markActive("table-list", () => false);
+  markActive("commit-list", () => false);
+  markActive("branch-list", () => false);
+  $("status").classList.add("active");
+  showView("detail");
+  $("viewer-title").textContent = `не закоммичено в ${branch}`;
+  const detail = $("detail");
+  detail.textContent = "";
+  detail.append(el("div", "meta dim", `от последнего коммита ${head || "(коммитов нет)"} · режим ${mode}`));
+  if (tables.length === 0) {
+    detail.append(el("div", "dim", "все закоммичено"));
+    return;
+  }
+
+  const form = el("form", "commit-form");
+  const input = el("input");
+  input.placeholder = "сообщение коммита";
+  input.spellcheck = false;
+  const submit = el("button", "", "закоммитить");
+  submit.type = "submit";
+  form.append(input, submit);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const message = input.value.trim();
+    if (!message) {
+      input.focus();
+      return;
+    }
+    runInConsole(`call gitdb_commit(${sqlString(message)});`);
+  });
+  detail.append(form);
+
+  const actions = el("div", "actions");
+  const discard = el("button", "link", "выкинуть изменения");
+  discard.type = "button";
+  discard.title = "call gitdb_restore();";
+  discard.addEventListener("click", () => {
+    if (confirm("Выкинуть все незакоммиченное? Вернуть будет нельзя.")) runInConsole("call gitdb_restore();");
+  });
+  actions.append(discard);
+  detail.append(actions);
+
+  for (const table of tables) renderTableDiff(detail, table);
+  input.focus();
+}
+
 // коммит: что поменял по сравнению с родителем
 async function openCommit(id) {
   state.current = null;
   state.detail = { kind: "commit", id };
+  $("status").classList.remove("active");
   markActive("table-list", () => false);
   markActive("commit-list", (li) => Number(li.dataset.id) === id);
   markActive("branch-list", () => false);
@@ -575,7 +684,8 @@ async function openCommit(id) {
   }
   if (state.detail?.id !== id) return; // пока грузили, кликнули другой
   const commit = data.commit;
-  $("viewer-title").textContent = `коммит ${commit.id} · ${commit.hash.slice(0, 8)}`;
+  const short = commit.hash.slice(0, 8);
+  $("viewer-title").textContent = `коммит ${short} · ${commit.id}`;
 
   const meta = el("div", "meta");
   meta.append(
@@ -584,6 +694,19 @@ async function openCommit(id) {
   );
   if (commit.changes) meta.append(el("div", "dim", commit.changes));
   detail.append(meta);
+
+  // откат это новая транзакция, история не теряется (в manual потом gitdb_commit)
+  const actions = el("div", "actions");
+  const restore = el("button", "link", "откатиться сюда");
+  restore.type = "button";
+  restore.title = `call gitdb_restore('${short}');`;
+  restore.addEventListener("click", () => {
+    const dirty = state.status?.tables.length > 0;
+    if (dirty && !confirm("Есть незакоммиченное, откат его выкинет. Продолжить?")) return;
+    runInConsole(`call gitdb_restore('${short}');`);
+  });
+  actions.append(restore);
+  detail.append(actions);
 
   if (data.tables.length === 0) {
     detail.append(el("div", "dim", "в пользовательских таблицах ничего не поменялось"));
@@ -606,6 +729,7 @@ function renderTableDiff(detail, table) {
   if (table.changed) counts.push(el("span", "mod", ` ~${table.changed}`));
   if (table.removed) counts.push(el("span", "minus", ` -${table.removed}`));
   if (counts.length) title.append(el("span", "", "  "), ...counts);
+  for (const index of table.indexes || []) title.append(el("span", "dim", `  ${index}`));
   detail.append(title);
 
   if (table.error) {
@@ -681,6 +805,7 @@ async function openBranch(name) {
   }
   state.current = null;
   state.detail = { kind: "branch", name };
+  $("status").classList.remove("active");
   markActive("table-list", () => false);
   markActive("commit-list", () => false);
   markActive("branch-list", (li) => li.dataset.name === name);
