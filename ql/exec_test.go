@@ -358,3 +358,91 @@ func TestCommitLogSQL(t *testing.T) {
 		t.Fatal("delete from gitdb_log прошел")
 	}
 }
+
+func TestAsOfSQL(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table kv (k text primary key, v int)")
+	mustExec(t, db, "insert into kv values ('a', 1), ('b', 2)") // коммит 2
+	mustExec(t, db, "update kv set v = 10 where k = 'a'")       // 3
+	mustExec(t, db, "delete from kv where k = 'b'")             // 4
+	hash := string(mustExec(t, db, "select hash from gitdb_log where id = 2").Rows[0][0].Str)
+
+	cases := map[string]string{
+		"select * from kv as of 2":                                        "[a 1, b 2]",
+		"select * from kv as of 3 x where x.v > 5":                        "[a 10]",
+		"select * from kv as of '" + hash[:8] + "'":                       "[a 1, b 2]",
+		"select * from kv as of 2 x join kv as of 2 y on x.k = y.k":       "[a 1 a 1, b 2 b 2]",
+		"select count(*) from kv as of 4":                                 "[1]",
+		"select * from kv as b where b.k = 'a'":                           "[a 10]", // обычный алиас не сломался
+		"select * from kv as of 2 join kv as of '" + hash + "' z on true": "[a 1 a 1, a 1 b 2, b 2 a 1, b 2 b 2]",
+	}
+	for sql, want := range cases {
+		if got := rowsString(mustExec(t, db, sql)); got != want {
+			t.Errorf("%s\n got  %s\n want %s", sql, got, want)
+		}
+	}
+	for sql, want := range map[string]string{
+		"select * from kv as of 2 x join kv as of 3 y on x.k = y.k": "different AS OF",
+		"select * from kv as of 2 x join kv y on x.k = y.k":         "different AS OF",
+		"select * from kv as of 77":                                 "not found",
+		"select * from kv as of":                                    "expected a commit id",
+		"set gitdb.keep_commits = lots":                             "invalid value",
+		"set work_mem = 4":                                          "unrecognized configuration parameter",
+	} {
+		if _, err := Exec(db, sql); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: ждали ошибку %q, получили %v", sql, want, err)
+		}
+	}
+	plan := rowsString(mustExec(t, db, "explain select * from kv as of 2"))
+	if !strings.Contains(plan, "read kv as of 2") {
+		t.Errorf("explain не пишет версию: %s", plan)
+	}
+
+	mustExec(t, db, "set gitdb.keep_commits to 2")
+	if got := rowsString(mustExec(t, db, "show gitdb.keep_commits")); got != "[2]" {
+		t.Errorf("show: %s", got)
+	}
+	if _, err := Exec(db, "select * from kv as of 2"); err == nil || !strings.Contains(err.Error(), "last 2 commits") {
+		t.Errorf("коммит вне окна: %v", err)
+	}
+	mustExec(t, db, "set gitdb.keep_commits = all")
+	if got := rowsString(mustExec(t, db, "show gitdb.keep_commits")); got != "[all]" {
+		t.Errorf("show all: %s", got)
+	}
+}
+
+// AS OF внутри BEGIN читает свой снимок и не трогает транзакцию, SET внутри нельзя
+func TestAsOfInSession(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table kv (k text primary key, v int)")
+	mustExec(t, db, "insert into kv values ('a', 1)") // 2
+
+	session := NewSession(db)
+	defer session.Close()
+	exec := func(sql string) (string, error) {
+		res, err := session.Exec(sql)
+		if err != nil {
+			return "", err
+		}
+		return rowsString(res), nil
+	}
+	exec("begin")
+	exec("update kv set v = 5 where k = 'a'")
+	if got, err := exec("select * from kv as of 2"); err != nil || got != "[a 1]" {
+		t.Fatalf("as of внутри begin: %s %v", got, err)
+	}
+	if got, _ := exec("select * from kv"); got != "[a 5]" {
+		t.Fatalf("своя транзакция пропала: %s", got)
+	}
+	if got, err := exec("show gitdb.keep_commits"); err != nil || got != "[100]" {
+		t.Fatalf("show внутри begin: %s %v", got, err)
+	}
+	if _, err := exec("set gitdb.keep_commits = 5"); err == nil {
+		t.Fatal("set внутри begin прошел")
+	}
+	if tag, _ := session.Exec("commit"); tag.Tag != "ROLLBACK" {
+		t.Fatalf("после ошибки commit должен откатить, а вышло %s", tag.Tag)
+	}
+}

@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -16,8 +17,7 @@ import (
 // только внутри файла, после большого DROP TABLE файл так и остается толстым
 //
 // что нужно и что нет
-//   - нужно все до чего можно дойти от корней, сейчас корень один (текущее дерево)
-//     когда будут снапшоты и ветки, их корни просто добавятся в roots
+//   - нужно все до чего можно дойти от корней: текущее дерево и снимки в окне (см snapshot.go)
 //     общая страница копируется один раз (moved: старый номер -> новый), так история не раздуется
 //   - открытая транзакция читает свой снимок, его страницы могут быть уже в free list
 //     поэтому как в sqlite, пока открыта хоть одна транзакция VACUUM отказывает
@@ -69,12 +69,14 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 
 	// 0 мета, 1 пустая нода free list (в списке всегда есть хоть одна нода, см readRoot), дальше дерево
 	const FREE_LIST_PAGE = 1
-	copier := pageCopier{db: db, fd: fd, next: 2, moved: map[uint64]uint64{}}
-	root := uint64(0)
-	if db.tree.Root != 0 {
-		if root, err = copier.copy(db.tree.Root); err != nil {
-			return stats, err
-		}
+	copier := pageCopier{read: db.pageRead, fd: fd, next: 2, moved: make([]uint64, db.page.flushed)}
+	root, err := copier.copyRoot(db.tree.Root)
+	if err != nil {
+		return stats, err
+	}
+	snapRoot, err := vacuumSnapshots(db, &copier)
+	if err != nil {
+		return stats, err
 	}
 	if err := pwriteFull(fd, make([]byte, btree.BTREE_PAGE_SIZE), FREE_LIST_PAGE*btree.BTREE_PAGE_SIZE); err != nil {
 		return stats, err
@@ -82,7 +84,7 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 	if err := syscall.Fsync(fd); err != nil {
 		return stats, err
 	}
-	meta := encodeMeta(root, copier.next, FREE_LIST_PAGE, 0, FREE_LIST_PAGE, 0, db.version)
+	meta := encodeMeta(root, copier.next, FREE_LIST_PAGE, 0, FREE_LIST_PAGE, 0, db.version, snapRoot)
 	if err := pwriteFull(fd, meta, 0); err != nil {
 		return stats, err
 	}
@@ -129,21 +131,66 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 	return stats, nil
 }
 
+// снимки переезжают вместе с деревом, общие страницы копируются один раз (moved)
+// дерево snaps строим заново в памяти уже с новыми корнями и пишем следом
+// старое копировать нельзя, там могут остаться версии которые выпали из окна (trimSnapshots
+// уберет их только на следующем коммите), а их страницы давно отданы под другое
+func vacuumSnapshots(db *KV, copier *pageCopier) (uint64, error) {
+	if len(db.snapshots) == 0 {
+		return 0, nil
+	}
+	var pages [][]byte
+	snaps := btree.BTree{
+		GetNode: func(ptr uint64) []byte { return pages[ptr-1] },
+		NewNode: func(node []byte) uint64 {
+			pages = append(pages, node)
+			return uint64(len(pages))
+		},
+		DelNode: func(ptr uint64) { pages[ptr-1] = nil },
+	}
+	for _, version := range db.snapshots {
+		old, _ := snapshotRoot(db, version)
+		root, err := copier.copyRoot(old)
+		if err != nil {
+			return 0, err
+		}
+		snaps.Insert(snapKey(version), binary.LittleEndian.AppendUint64(nil, root))
+	}
+	// номера в памяти свои (с 1), поэтому и moved свой, а файл и счетчик общие
+	memCopier := pageCopier{
+		read: func(ptr uint64) []byte { return pages[ptr-1] },
+		fd:   copier.fd, next: copier.next, moved: make([]uint64, len(pages)+1),
+	}
+	root, err := memCopier.copyRoot(snaps.Root)
+	copier.next = memCopier.next
+	return root, err
+}
+
 // копия дерева, номера новые и идут подряд
 // родитель получает номер раньше детей, так при обходе по порядку ключей диск идет почти подряд
+// moved это слайс по старым номерам, а не мапа: 8 байт на страницу файла против ~50 у мапы
+// на 10гб файле это ~20мб вместо ~130мб, 0 значит еще не копировали (новые номера с 2)
 type pageCopier struct {
-	db    *KV
+	read  func(uint64) []byte
 	fd    int
 	next  uint64
-	moved map[uint64]uint64
+	moved []uint64
+}
+
+// пустое дерево (корень 0) так и остается пустым
+func (copier *pageCopier) copyRoot(ptr uint64) (uint64, error) {
+	if ptr == 0 {
+		return 0, nil
+	}
+	return copier.copy(ptr)
 }
 
 func (copier *pageCopier) copy(ptr uint64) (uint64, error) {
-	if moved, ok := copier.moved[ptr]; ok {
+	if moved := copier.moved[ptr]; moved != 0 {
 		return moved, nil
 	}
 	node := make([]byte, btree.BTREE_PAGE_SIZE)
-	copy(node, copier.db.pageRead(ptr))
+	copy(node, copier.read(ptr))
 	newPtr := copier.next
 	copier.next++
 	copier.moved[ptr] = newPtr

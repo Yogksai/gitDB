@@ -287,6 +287,10 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		return execExplain(req, tx)
 	case *QLVacuum:
 		return nil, errors.New("VACUUM cannot run inside a transaction block")
+	case *QLSet:
+		return nil, errors.New("SET cannot run inside a transaction block, the setting is saved in the database")
+	case *QLShow:
+		return nil, errors.New("SHOW needs the database, not a transaction")
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
@@ -298,6 +302,9 @@ func ExecTX(tx *table.DBTX, sql string) (*QLResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if hasAsOf(stmt) {
+		return nil, errors.New("AS OF needs its own read-only transaction, use Exec or Session")
+	}
 	return execStmt(tx, stmt)
 }
 
@@ -308,10 +315,126 @@ func Exec(db *table.DB, sql string) (*QLResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := stmt.(*QLVacuum); ok {
-		return execVacuum(db)
+	if res, handled, err := execOutsideTX(db, stmt); handled {
+		return res, err
 	}
 	return execAutocommit(db, stmt, sql)
+}
+
+// то что живет вне обычной транзакции, false значит это обычный запрос
+func execOutsideTX(db *table.DB, stmt any) (*QLResult, bool, error) {
+	switch req := stmt.(type) {
+	case *QLVacuum:
+		res, err := execVacuum(db)
+		return res, true, err
+	case *QLSet:
+		res, err := execSet(db, req)
+		return res, true, err
+	}
+	return execReadOnly(db, stmt)
+}
+
+// SHOW и AS OF открытую транзакцию сессии не трогают, работают и внутри BEGIN
+func execReadOnly(db *table.DB, stmt any) (*QLResult, bool, error) {
+	if req, ok := stmt.(*QLShow); ok {
+		res, err := execShow(db, req)
+		return res, true, err
+	}
+	commit, ok, err := asOfCommit(db, stmt)
+	if err != nil || !ok {
+		return nil, ok || err != nil, err
+	}
+	res, err := execAsOf(db, commit, stmt)
+	return res, true, err
+}
+
+// AS OF
+
+var errDifferentAsOf = errors.New("different AS OF in one query are not supported yet, every table must read the same commit")
+
+func hasAsOf(stmt any) bool {
+	if explain, ok := stmt.(*QLExplain); ok {
+		stmt = explain.Stmt
+	}
+	sel, ok := stmt.(*QLSelect)
+	return ok && slices.ContainsFunc(sel.From, func(item QLFrom) bool { return item.AsOf != nil })
+}
+
+// коммит на весь запрос, false если AS OF нет
+// разные версии в одном запросе пока нельзя, нужны два снимка сразу (будет в diff)
+// таблица без AS OF рядом с таблицей с AS OF это тоже разные версии (текущая и старая)
+func asOfCommit(db *table.DB, stmt any) (int64, bool, error) {
+	if !hasAsOf(stmt) {
+		return 0, false, nil
+	}
+	if explain, ok := stmt.(*QLExplain); ok {
+		stmt = explain.Stmt
+	}
+	commit := int64(-1)
+	for _, item := range stmt.(*QLSelect).From {
+		if item.AsOf == nil {
+			return 0, false, errDifferentAsOf
+		}
+		id := item.AsOf.Commit
+		if item.AsOf.Hash != "" {
+			var err error
+			if id, err = db.ResolveCommit(item.AsOf.Hash); err != nil {
+				return 0, false, err
+			}
+		}
+		if commit >= 0 && id != commit {
+			return 0, false, errDifferentAsOf
+		}
+		commit = id
+	}
+	return commit, true, nil
+}
+
+// запрос на снимке, транзакция только на чтение, коммитить нечего
+func execAsOf(db *table.DB, commit int64, stmt any) (*QLResult, error) {
+	var tx table.DBTX
+	if err := db.BeginAt(&tx, commit); err != nil {
+		return nil, err
+	}
+	defer db.Abort(&tx)
+	return execStmt(&tx, stmt)
+}
+
+// SET и SHOW, пока одна настройка, окно снимков
+
+const KEEP_SETTING = "gitdb.keep_commits"
+
+func checkSetting(name string) error {
+	if name != KEEP_SETTING {
+		return fmt.Errorf("unrecognized configuration parameter %q", name)
+	}
+	return nil
+}
+
+func execSet(db *table.DB, req *QLSet) (*QLResult, error) {
+	if err := checkSetting(req.Name); err != nil {
+		return nil, err
+	}
+	keep, err := table.ParseKeep(req.Value)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.SetKeepCommits(keep); err != nil {
+		return nil, err
+	}
+	return &QLResult{Tag: "SET"}, nil
+}
+
+func execShow(db *table.DB, req *QLShow) (*QLResult, error) {
+	if err := checkSetting(req.Name); err != nil {
+		return nil, err
+	}
+	keep, err := db.KeepCommits()
+	if err != nil {
+		return nil, err
+	}
+	row := []table.Value{{Type: table.TYPE_BYTES, Str: []byte(table.FormatKeep(keep))}}
+	return &QLResult{Tag: "SHOW", Names: []string{req.Name}, Rows: [][]table.Value{row}, Count: 1}, nil
 }
 
 // VACUUM живет вне транзакций, своя же открытая транзакция ему бы и помешала
@@ -410,14 +533,20 @@ func (s *Session) Exec(sql string) (*QLResult, error) {
 		return &QLResult{Tag: "ROLLBACK"}, nil
 	}
 
-	if _, ok := stmt.(*QLVacuum); ok && s.tx == nil {
-		return execVacuum(s.db)
-	}
 	if s.tx == nil {
+		if res, handled, err := execOutsideTX(s.db, stmt); handled {
+			return res, err
+		}
 		return execAutocommit(s.db, stmt, sql)
 	}
 	if s.failed {
 		return nil, errors.New("current transaction is aborted, commands ignored until end of transaction block")
+	}
+	if res, handled, err := execReadOnly(s.db, stmt); handled {
+		if err != nil {
+			s.failed = true // как любая ошибка внутри BEGIN
+		}
+		return res, err
 	}
 	// паника посреди BEGIN ... тоже не должна оставить висящую транзакцию
 	defer func() {

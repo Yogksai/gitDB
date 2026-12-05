@@ -39,6 +39,11 @@ type KV struct {
 	ongoing []uint64      // версии транзакций которые сейчас открыты
 	history []CommittedTX // что меняли недавние коммиты, для поиска конфликтов
 	mutex   sync.Mutex    // Begin Commit Abort по одному
+
+	// снимки для AS OF (см snapshot.go)
+	snaps     btree.BTree // версия -> корень основного дерева, корень snaps в мете
+	snapshots []uint64    // версии в окне по возрастанию
+	keep      int         // сколько последних снимков хранить, KEEP_ALL все
 }
 
 var errKeyEmpty = errors.New("key must not be empty")
@@ -90,6 +95,10 @@ func (db *KV) Open() (err error) {
 	db.tree.GetNode = db.pageRead
 	db.tree.NewNode = db.pageAlloc
 	db.tree.DelNode = db.pageFree
+	db.snaps.GetNode = db.pageRead
+	db.snaps.NewNode = db.pageAlloc
+	db.snaps.DelNode = db.pageFree
+	db.keep = KEEP_ALL // пока сверху не сказали сколько, ничего не выкидываем
 	db.free.get = db.pageRead
 	db.free.new = db.pageAppend
 	db.free.set = db.pageWrite
@@ -124,6 +133,7 @@ func (db *KV) Open() (err error) {
 	if err := readRoot(db, stat.Size); err != nil {
 		return err
 	}
+	loadSnapshots(db)
 	db.free.SetMaxSeq() // освобожденное в прошлые разы уже можно брать
 	return nil
 }

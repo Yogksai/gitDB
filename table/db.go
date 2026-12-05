@@ -23,6 +23,11 @@ func (db *DB) Open() error {
 	if err := db.kv.Open(); err != nil {
 		return err
 	}
+	// окно снимков до сноса мусора, снос тоже коммитит и по дороге режет снимки
+	if err := db.loadKeep(); err != nil {
+		db.kv.Close()
+		return err
+	}
 	if err := db.purgeDropped(); err != nil {
 		db.kv.Close()
 		return err

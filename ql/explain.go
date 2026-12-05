@@ -151,6 +151,13 @@ func (query *selectQuery) explain(out *planWriter) {
 	for i, src := range query.sources {
 		plan := plans[i]
 		title := "read " + src.tdef.Name
+		switch {
+		case src.asOf == nil:
+		case src.asOf.Hash != "":
+			title += fmt.Sprintf(" as of '%s'", src.asOf.Hash)
+		default:
+			title += fmt.Sprintf(" as of %d", src.asOf.Commit)
+		}
 		if src.alias != src.tdef.Name {
 			title += " as " + src.alias
 		}

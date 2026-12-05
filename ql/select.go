@@ -34,7 +34,8 @@ type source struct {
 	offset int
 	width  int
 	joined bool
-	bare   []int // какие колонки таблицы еще и голым именем
+	bare   []int   // какие колонки таблицы еще и голым именем
+	asOf   *QLAsOf // только чтобы explain написал какую версию читаем
 }
 
 func (src *source) appendBlock(row []table.Value, rec table.Record) []table.Value {
@@ -70,7 +71,7 @@ func newSelectQuery(req *QLSelect, tx *table.DBTX) (*selectQuery, error) {
 		if query.source(from.Alias) != nil {
 			return nil, fmt.Errorf("table name %q specified more than once", from.Alias)
 		}
-		query.sources = append(query.sources, &source{alias: from.Alias, tdef: tdef, on: from.On})
+		query.sources = append(query.sources, &source{alias: from.Alias, tdef: tdef, on: from.On, asOf: from.AsOf})
 	}
 	owners := map[string]int{} // у скольких таблиц есть такая колонка
 	for _, src := range query.sources {

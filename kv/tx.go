@@ -31,6 +31,7 @@ type KVTX struct {
 	reads   []KeyRange // что читали, для поиска конфликтов
 	// OnCommit, вызывается в Commit под мьютексом, см SetCommitHook
 	onCommit CommitHook
+	readOnly bool // BeginAt, старая версия, писать некуда
 }
 
 // CommitHook получает номер версии которую сейчас закоммитят и основное дерево как оно есть
@@ -66,12 +67,17 @@ const (
 func (db *KV) Begin(tx *KVTX) {
 	db.mutex.Lock()
 	defer db.mutex.Unlock()
+	db.begin(tx, db.tree.Root, db.version)
+}
+
+// под мьютексом, root и version это какое дерево видит транзакция (текущее или снимок)
+func (db *KV) begin(tx *KVTX, root uint64, version uint64) {
 	*tx = KVTX{db: db}
 
-	tx.snapshot.Root = db.tree.Root
+	tx.snapshot.Root = root
 	chunks := db.mmap.chunks // копия слайса, писатель может дописать новый кусок, нам похуй
 	tx.snapshot.GetNode = func(ptr uint64) []byte { return mmapRead(ptr, chunks) }
-	tx.version = db.version
+	tx.version = version
 	db.ongoing = append(db.ongoing, tx.version)
 
 	// pending живет просто в памяти, номер страницы это индекс+1 (0 значит пустое дерево)
@@ -99,6 +105,10 @@ func (db *KV) Commit(tx *KVTX) error {
 		db.txDone(tx) // ничего не меняли
 		return nil
 	}
+	if tx.readOnly {
+		db.txDone(tx)
+		return ErrReadOnly
+	}
 	if detectConflicts(db, tx) {
 		db.txDone(tx)
 		return ErrConflict
@@ -107,6 +117,7 @@ func (db *KV) Commit(tx *KVTX) error {
 		db.txDone(tx)
 		return err
 	}
+	snapshot := tx.onCommit != nil // коммит попал в gitdb_log, его можно будет открыть через AS OF
 	db.txDone(tx)
 
 	meta := saveMeta(db)
@@ -125,9 +136,14 @@ func (db *KV) Commit(tx *KVTX) error {
 			panic("unreachable")
 		}
 	}
+	if snapshot {
+		addSnapshot(db, db.version+1)
+	}
+	trimSnapshots(db)
 	db.releaseReuse() // до записи, free list тоже меняется и должен попасть на диск
 	db.version++
 	if err := updateOrRevert(db, meta); err != nil {
+		loadSnapshots(db) // мета откатилась вместе с корнем snaps, список версий тоже назад
 		return err
 	}
 	db.history = append(db.history, CommittedTX{db.version, writes})
@@ -170,7 +186,7 @@ func (db *KV) txDone(tx *KVTX) {
 		db.history = db.history[:0]
 		return
 	}
-	oldest := db.oldestVersion()
+	oldest := db.oldestTx()
 	cut := 0
 	for cut < len(db.history) && !versionBefore(oldest, db.history[cut].version) {
 		cut++
@@ -204,12 +220,23 @@ func rangesOverlap(reads []KeyRange, writes []KeyRange) bool {
 	return false
 }
 
-func (db *KV) oldestVersion() uint64 {
+// самая старая открытая транзакция, историю коммитов для конфликтов режем по ней
+func (db *KV) oldestTx() uint64 {
 	oldest := db.version
 	for _, version := range db.ongoing {
 		if versionBefore(version, oldest) {
 			oldest = version
 		}
+	}
+	return oldest
+}
+
+// самый старый читатель для free list, транзакции и хранимые снимки
+// снимки в историю конфликтов не идут, иначе она бы не резалась никогда и жрала память
+func (db *KV) oldestVersion() uint64 {
+	oldest := db.oldestTx()
+	if len(db.snapshots) > 0 && versionBefore(db.snapshots[0], oldest) {
+		oldest = db.snapshots[0]
 	}
 	return oldest
 }

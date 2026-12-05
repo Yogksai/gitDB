@@ -41,6 +41,14 @@ type QLFrom struct {
 	Table string
 	Alias string // как таблицу звать в выражениях, по умолчанию ее имя
 	On    QLNode // у первой таблицы, CROSS JOIN и через запятую пусто
+	AsOf  *QLAsOf
+}
+
+// FROM books AS OF 4 или AS OF 'a1b2c3', как в oracle (AS OF SCN) и dolt
+// читаем таблицу как она была после коммита из gitdb_log
+type QLAsOf struct {
+	Commit int64  // id коммита, если задан числом
+	Hash   string // или hash (можно начало), тогда Commit ищем по gitdb_log
 }
 
 type QLSelect struct {
@@ -98,6 +106,18 @@ type QLCreateIndex struct {
 type QLDropTable struct {
 	Tables   []string
 	IfExists bool
+}
+
+// SET gitdb.keep_commits = 100, SET ... TO all, пока только эта настройка
+// в postgres SET живет до конца сессии, а у нас пишется в базу, окно снимков одно на файл
+type QLSet struct {
+	Name  string
+	Value string
+}
+
+// SHOW gitdb.keep_commits
+type QLShow struct {
+	Name string
 }
 
 // VACUUM и VACUUM FULL одно и то же, файл переписывается целиком (как VACUUM FULL в postgres)
@@ -204,9 +224,43 @@ func parseStatement(p *Parser) any {
 		parseKeyword(p, "transaction")
 		parseKeyword(p, "work")
 		return &QLRollback{}
+	case parseKeyword(p, "set"):
+		stmt := &QLSet{Name: parseSettingName(p)}
+		if !parseKeyword(p, "=") {
+			expect(p, "to", "expected = or TO")
+		}
+		stmt.Value = parseSettingValue(p)
+		return stmt
+	case parseKeyword(p, "show"):
+		return &QLShow{Name: parseSettingName(p)}
 	}
 	fail(p, "unknown statement")
 	return nil
+}
+
+// gitdb.keep_commits, имя с точкой как у своих настроек в postgres
+func parseSettingName(p *Parser) string {
+	name := mustIdent(p)
+	for parseKeyword(p, ".") {
+		name += "." + mustIdent(p)
+	}
+	return name
+}
+
+// 100, 'all', all, default
+func parseSettingValue(p *Parser) string {
+	if num, ok := parseNumber(p); ok {
+		return strconv.FormatInt(num, 10)
+	}
+	if str, ok := parseString(p); ok {
+		return string(str)
+	}
+	for _, word := range []string{"all", "default"} {
+		if parseKeyword(p, word) {
+			return word
+		}
+	}
+	return mustIdent(p)
 }
 
 // лексика, отдельного токенайзера нет, читаем прямо из строки
@@ -733,6 +787,16 @@ func parseFrom(p *Parser, stmt *QLSelect) {
 func parseFromItem(p *Parser) QLFrom {
 	item := QLFrom{Table: mustIdent(p)}
 	item.Alias = item.Table
+	if parseKeyword(p, "as", "of") {
+		item.AsOf = &QLAsOf{}
+		if num, ok := parseNumber(p); ok {
+			item.AsOf.Commit = num
+		} else if hash, ok := parseString(p); ok {
+			item.AsOf.Hash = string(hash)
+		} else {
+			fail(p, "expected a commit id or hash after AS OF")
+		}
+	}
 	if parseKeyword(p, "as") {
 		item.Alias = mustIdent(p)
 	} else if alias, ok := parseIdent(p); ok {
