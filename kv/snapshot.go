@@ -1,12 +1,9 @@
 package kv
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"slices"
-
-	"github.com/Yogksai/gitDB/btree"
 )
 
 // Снимки для AS OF
@@ -19,8 +16,7 @@ import (
 // так что хранимый снимок это просто вечный читатель, oldestVersion учитывает самый старый снимок
 //
 // снимок делаем на каждый коммит с хуком (то есть на каждую строку gitdb_log), храним последние keep
-// корень каждой версии лежит в отдельном маленьком дереве snaps (версия -> корень), его корень в мете
-// в основное дерево класть нельзя, вставка поменяла бы тот самый корень который сохраняем
+// корень каждой версии лежит в каталоге (версия -> корень, см catalog.go)
 //
 // цена: пока снимок в окне, ни одна страница освобожденная после него не переиспользуется,
 // файл растет как с транзакцией которую забыли закрыть, отпускает когда снимок выпал из окна
@@ -35,16 +31,6 @@ func snapKey(version uint64) []byte {
 	return binary.BigEndian.AppendUint64(nil, version)
 }
 
-// какие версии лежат в snaps, при Open и после упавшей записи
-func loadSnapshots(db *KV) {
-	db.snapshots = db.snapshots[:0]
-	for iter := db.snaps.Seek(nil, btree.CMP_GT); iter.Valid(); iter.Next() {
-		key, _ := iter.Deref()
-		db.snapshots = append(db.snapshots, binary.BigEndian.Uint64(key))
-	}
-	db.snapshots = cutWindow(db.snapshots, db.keep)
-}
-
 // оставить последние keep
 func cutWindow(versions []uint64, keep int) []uint64 {
 	if keep == KEEP_ALL || len(versions) <= keep {
@@ -53,9 +39,9 @@ func cutWindow(versions []uint64, keep int) []uint64 {
 	return slices.Delete(versions, 0, len(versions)-keep)
 }
 
-// SetKeep сколько последних снимков хранить, 0 ни одного, KEEP_ALL все
-// лишние выпадают сразу, их страницы free list начнет отдавать со следующего коммита,
-// а из дерева snaps их уберет следующий коммит (trimSnapshots)
+// SetKeep сколько последних снимков хранить, 0 ни одного, KEEP_ALL все, только в памяти
+// (сохранить в базу это SaveKeep). лишние выпадают сразу, их страницы free list начнет отдавать
+// со следующего коммита, а из каталога их уберет следующий коммит (trimCatalog)
 func (db *KV) SetKeep(keep int) {
 	db.mutex.Lock()
 	defer db.mutex.Unlock()
@@ -75,24 +61,8 @@ func addSnapshot(db *KV, version uint64) {
 	if db.keep == 0 {
 		return
 	}
-	db.snaps.Insert(snapKey(version), binary.LittleEndian.AppendUint64(nil, db.tree.Root))
+	db.catalog.Insert(snapKey(version), putU64s(db.tree.Root))
 	db.snapshots = cutWindow(append(db.snapshots, version), db.keep)
-}
-
-// выкинуть из snaps версии, которые выпали из окна
-// ключи сначала собираем, писать в дерево пока по нему идет итератор нельзя
-func trimSnapshots(db *KV) {
-	var stale [][]byte
-	for iter := db.snaps.Seek(nil, btree.CMP_GT); iter.Valid(); iter.Next() {
-		key, _ := iter.Deref()
-		if len(db.snapshots) > 0 && binary.BigEndian.Uint64(key) >= db.snapshots[0] {
-			break
-		}
-		stale = append(stale, bytes.Clone(key))
-	}
-	for _, key := range stale {
-		db.snaps.Delete(key)
-	}
 }
 
 // корень версии, если она еще в окне
@@ -100,9 +70,9 @@ func snapshotRoot(db *KV, version uint64) (uint64, bool) {
 	if _, ok := slices.BinarySearch(db.snapshots, version); !ok {
 		return 0, false
 	}
-	val, ok := db.snaps.Get(snapKey(version))
+	val, ok := db.catalog.Get(snapKey(version))
 	assert(ok)
-	return binary.LittleEndian.Uint64(val), true
+	return u64(val, 0), true
 }
 
 // BeginAt транзакция только на чтение, видит базу как она была после коммита version

@@ -107,7 +107,13 @@ func (query *selectQuery) sketchPlans() ([]scanPlan, []table.Record) {
 	var row []table.Value
 	for _, src := range query.sources {
 		outer := table.Record{Cols: query.envCols[:len(row)], Vals: row}
-		plans = append(plans, choosePlan(src.tdef, src.alias, andNodes(src.on, query.req.Where), outer))
+		where := andNodes(src.on, query.req.Where)
+		if src.virtual { // индексов нет, проверяем все
+			parts := splitAnd(where)
+			plans = append(plans, scanPlan{index: -1, parts: parts, covered: make([]bool, len(parts))})
+		} else {
+			plans = append(plans, choosePlan(src.tdef, src.alias, where, outer))
+		}
 		outers = append(outers, outer)
 		row = src.appendBlock(slices.Clone(row), placeholderRow(src.tdef))
 	}
@@ -151,6 +157,9 @@ func (query *selectQuery) explain(out *planWriter) {
 	for i, src := range query.sources {
 		plan := plans[i]
 		title := "read " + src.tdef.Name
+		if src.call != "" {
+			title = "read " + src.call
+		}
 		switch {
 		case src.asOf == nil:
 		case src.asOf.Hash != "":
@@ -165,7 +174,11 @@ func (query *selectQuery) explain(out *planWriter) {
 			title = "for each " + query.aliases(i) + ": " + title
 		}
 		out.step(title)
-		out.detail(plan.describe(src.tdef))
+		if src.virtual {
+			out.detail(fmt.Sprintf("computed in memory, %s", plural(int64(len(src.rows)), "row")))
+		} else {
+			out.detail(plan.describe(src.tdef))
+		}
 		// ON проверяется на своей таблице, WHERE только когда собрали строку из всех таблиц
 		var filter []QLNode
 		for j, part := range plan.parts {
@@ -191,7 +204,7 @@ func (query *selectQuery) explain(out *planWriter) {
 			out.read += st.read
 		}
 		if len(filter) > 0 {
-			if note := plan.unusedIndexes(src.tdef); note != "" {
+			if note := plan.unusedIndexes(src.tdef); note != "" && !src.virtual {
 				out.detail(note)
 			}
 			out.detail("keep if " + joinAnd(filter))
@@ -200,7 +213,9 @@ func (query *selectQuery) explain(out *planWriter) {
 				out.detail(fmt.Sprintf("%s -> %s (%s kept)", countText(st.read), plural(st.kept, "row"), percentText(st.kept, st.read)))
 			}
 		}
-		planHints(out, src.tdef, src.alias, plan, outers[i], func(part int) bool { return checked(i, part) })
+		if !src.virtual {
+			planHints(out, src.tdef, src.alias, plan, outers[i], func(part int) bool { return checked(i, part) })
+		}
 	}
 
 	switch {

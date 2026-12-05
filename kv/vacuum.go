@@ -1,7 +1,6 @@
 package kv
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +16,7 @@ import (
 // только внутри файла, после большого DROP TABLE файл так и остается толстым
 //
 // что нужно и что нет
-//   - нужно все до чего можно дойти от корней: текущее дерево и снимки в окне (см snapshot.go)
+//   - нужно все до чего можно дойти от корней: текущее дерево, другие ветки и снимки в окне (catalog.go)
 //     общая страница копируется один раз (moved: старый номер -> новый), так история не раздуется
 //   - открытая транзакция читает свой снимок, его страницы могут быть уже в free list
 //     поэтому как в sqlite, пока открыта хоть одна транзакция VACUUM отказывает
@@ -74,7 +73,7 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 	if err != nil {
 		return stats, err
 	}
-	snapRoot, err := vacuumSnapshots(db, &copier)
+	snapRoot, err := vacuumCatalog(db, &copier)
 	if err != nil {
 		return stats, err
 	}
@@ -131,16 +130,17 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 	return stats, nil
 }
 
-// снимки переезжают вместе с деревом, общие страницы копируются один раз (moved)
-// дерево snaps строим заново в памяти уже с новыми корнями и пишем следом
-// старое копировать нельзя, там могут остаться версии которые выпали из окна (trimSnapshots
+// снимки и ветки переезжают вместе с деревом, общие страницы копируются один раз (moved)
+// каталог строим заново в памяти уже с новыми корнями и пишем следом
+// старый копировать нельзя, там могут остаться снимки которые выпали из окна (trimCatalog
 // уберет их только на следующем коммите), а их страницы давно отданы под другое
-func vacuumSnapshots(db *KV, copier *pageCopier) (uint64, error) {
-	if len(db.snapshots) == 0 {
-		return 0, nil
+func vacuumCatalog(db *KV, copier *pageCopier) (uint64, error) {
+	entries, err := catalogEntries(db, copier.copyRoot)
+	if err != nil {
+		return 0, err
 	}
 	var pages [][]byte
-	snaps := btree.BTree{
+	catalog := btree.BTree{
 		GetNode: func(ptr uint64) []byte { return pages[ptr-1] },
 		NewNode: func(node []byte) uint64 {
 			pages = append(pages, node)
@@ -148,20 +148,15 @@ func vacuumSnapshots(db *KV, copier *pageCopier) (uint64, error) {
 		},
 		DelNode: func(ptr uint64) { pages[ptr-1] = nil },
 	}
-	for _, version := range db.snapshots {
-		old, _ := snapshotRoot(db, version)
-		root, err := copier.copyRoot(old)
-		if err != nil {
-			return 0, err
-		}
-		snaps.Insert(snapKey(version), binary.LittleEndian.AppendUint64(nil, root))
+	for _, entry := range entries {
+		catalog.Insert(entry[0], entry[1])
 	}
 	// номера в памяти свои (с 1), поэтому и moved свой, а файл и счетчик общие
 	memCopier := pageCopier{
 		read: func(ptr uint64) []byte { return pages[ptr-1] },
 		fd:   copier.fd, next: copier.next, moved: make([]uint64, len(pages)+1),
 	}
-	root, err := memCopier.copyRoot(snaps.Root)
+	root, err := memCopier.copyRoot(catalog.Root)
 	copier.next = memCopier.next
 	return root, err
 }

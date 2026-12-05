@@ -291,6 +291,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		return nil, errors.New("SET cannot run inside a transaction block, the setting is saved in the database")
 	case *QLShow:
 		return nil, errors.New("SHOW needs the database, not a transaction")
+	case *QLCreateBranch, *QLDropBranch:
+		return nil, errors.New("CREATE/DROP BRANCH cannot run inside a transaction block")
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
@@ -330,6 +332,13 @@ func execOutsideTX(db *table.DB, stmt any) (*QLResult, bool, error) {
 	case *QLSet:
 		res, err := execSet(db, req)
 		return res, true, err
+	case *QLCreateBranch:
+		return &QLResult{Tag: "CREATE BRANCH"}, true, db.CreateBranch(req.Name)
+	case *QLDropBranch:
+		if req.IfExists && !db.HasBranch(req.Name) {
+			return &QLResult{Tag: "DROP BRANCH"}, true, nil
+		}
+		return &QLResult{Tag: "DROP BRANCH"}, true, db.DropBranch(req.Name)
 	}
 	return execReadOnly(db, stmt)
 }
@@ -372,6 +381,9 @@ func asOfCommit(db *table.DB, stmt any) (int64, bool, error) {
 	}
 	commit := int64(-1)
 	for _, item := range stmt.(*QLSelect).From {
+		if isVirtual(item) {
+			continue // считается из базы, от версии не зависит
+		}
 		if item.AsOf == nil {
 			return 0, false, errDifferentAsOf
 		}
@@ -400,12 +412,14 @@ func execAsOf(db *table.DB, commit int64, stmt any) (*QLResult, error) {
 	return execStmt(&tx, stmt)
 }
 
-// SET и SHOW, пока одна настройка, окно снимков
+// SET и SHOW: окно снимков и текущая ветка
+// SET gitdb.branch = 'test' это checkout, ветка одна на всю базу, переключает всех кто к ней подключен
 
 const KEEP_SETTING = "gitdb.keep_commits"
+const BRANCH_SETTING = "gitdb.branch"
 
 func checkSetting(name string) error {
-	if name != KEEP_SETTING {
+	if name != KEEP_SETTING && name != BRANCH_SETTING {
 		return fmt.Errorf("unrecognized configuration parameter %q", name)
 	}
 	return nil
@@ -414,6 +428,12 @@ func checkSetting(name string) error {
 func execSet(db *table.DB, req *QLSet) (*QLResult, error) {
 	if err := checkSetting(req.Name); err != nil {
 		return nil, err
+	}
+	if req.Name == BRANCH_SETTING {
+		if err := db.Checkout(req.Value); err != nil {
+			return nil, err
+		}
+		return &QLResult{Tag: "SET"}, nil
 	}
 	keep, err := table.ParseKeep(req.Value)
 	if err != nil {
@@ -429,11 +449,15 @@ func execShow(db *table.DB, req *QLShow) (*QLResult, error) {
 	if err := checkSetting(req.Name); err != nil {
 		return nil, err
 	}
-	keep, err := db.KeepCommits()
-	if err != nil {
-		return nil, err
+	value := db.CurrentBranch()
+	if req.Name == KEEP_SETTING {
+		keep, err := db.KeepCommits()
+		if err != nil {
+			return nil, err
+		}
+		value = table.FormatKeep(keep)
 	}
-	row := []table.Value{{Type: table.TYPE_BYTES, Str: []byte(table.FormatKeep(keep))}}
+	row := []table.Value{{Type: table.TYPE_BYTES, Str: []byte(value)}}
 	return &QLResult{Tag: "SHOW", Names: []string{req.Name}, Rows: [][]table.Value{row}, Count: 1}, nil
 }
 

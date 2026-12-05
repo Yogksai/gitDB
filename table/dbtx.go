@@ -18,6 +18,11 @@ type DBTX struct {
 
 // tx могут переиспользовать (csv импорт пачками), так что все поля с нуля,
 // иначе изменения прошлой пачки посчитались бы в новом коммите еще раз
+// DB чья транзакция, виртуальным таблицам в ql нужна сама база (ветки, diff)
+func (tx *DBTX) DB() *DB {
+	return tx.db
+}
+
 func (db *DB) Begin(tx *DBTX) {
 	*tx = DBTX{db: db, tables: map[string]*TableDef{}}
 	db.kv.Begin(&tx.kv)

@@ -139,11 +139,11 @@ func (db *KV) Commit(tx *KVTX) error {
 	if snapshot {
 		addSnapshot(db, db.version+1)
 	}
-	trimSnapshots(db)
+	trimCatalog(db)
 	db.releaseReuse() // до записи, free list тоже меняется и должен попасть на диск
 	db.version++
 	if err := updateOrRevert(db, meta); err != nil {
-		loadSnapshots(db) // мета откатилась вместе с корнем snaps, список версий тоже назад
+		loadCatalog(db) // мета откатилась вместе с корнем каталога, память тоже назад
 		return err
 	}
 	db.history = append(db.history, CommittedTX{db.version, writes})
@@ -231,12 +231,21 @@ func (db *KV) oldestTx() uint64 {
 	return oldest
 }
 
-// самый старый читатель для free list, транзакции и хранимые снимки
-// снимки в историю конфликтов не идут, иначе она бы не резалась никогда и жрала память
+// самый старый читатель для free list: транзакции, хранимые снимки, точки ответвления веток
+// снимки и ветки в историю конфликтов не идут, иначе она бы не резалась никогда и жрала память
 func (db *KV) oldestVersion() uint64 {
 	oldest := db.oldestTx()
-	if len(db.snapshots) > 0 && versionBefore(db.snapshots[0], oldest) {
-		oldest = db.snapshots[0]
+	pins := []uint64{db.branchesPin()}
+	if len(db.snapshots) > 0 {
+		pins = append(pins, db.snapshots[0])
+	}
+	for _, ghost := range db.ghosts {
+		pins = append(pins, ghost.pin)
+	}
+	for _, pin := range pins {
+		if pin != 0 && versionBefore(pin, oldest) {
+			oldest = pin
+		}
 	}
 	return oldest
 }

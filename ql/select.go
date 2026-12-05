@@ -36,6 +36,10 @@ type source struct {
 	joined bool
 	bare   []int   // какие колонки таблицы еще и голым именем
 	asOf   *QLAsOf // только чтобы explain написал какую версию читаем
+	// виртуальная таблица (virtual.go), строки уже посчитаны, индексов нет
+	virtual bool
+	call    string // gitdb_diff('books', 2, 5), для explain
+	rows    []table.Record
 }
 
 func (src *source) appendBlock(row []table.Value, rec table.Record) []table.Value {
@@ -64,14 +68,27 @@ type selectQuery struct {
 func newSelectQuery(req *QLSelect, tx *table.DBTX) (*selectQuery, error) {
 	query := &selectQuery{req: req, tx: tx}
 	for _, from := range req.From {
-		tdef, err := mustTable(tx, from.Table)
+		var tdef *table.TableDef
+		var rows []table.Record
+		var err error
+		if isVirtual(from) {
+			tdef, rows, err = virtualTable(tx, from)
+		} else {
+			tdef, err = mustTable(tx, from.Table)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if query.source(from.Alias) != nil {
 			return nil, fmt.Errorf("table name %q specified more than once", from.Alias)
 		}
-		query.sources = append(query.sources, &source{alias: from.Alias, tdef: tdef, on: from.On, asOf: from.AsOf})
+		query.sources = append(query.sources, &source{
+			alias: from.Alias, tdef: tdef, on: from.On, asOf: from.AsOf,
+			virtual: isVirtual(from), rows: rows,
+		})
+		if from.Call {
+			query.sources[len(query.sources)-1].call = callText(from)
+		}
 	}
 	owners := map[string]int{} // у скольких таблиц есть такая колонка
 	for _, src := range query.sources {
@@ -138,6 +155,41 @@ func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.R
 		start := time.Now()
 		defer func() { st.dur += time.Since(start) }()
 	}
+	// одна строка этой таблицы, false значит хватит (LIMIT)
+	visit := func(rec table.Record) (bool, error) {
+		if st != nil {
+			st.read++
+		}
+		next := make([]table.Value, 0, len(row)+src.width)
+		next = src.appendBlock(append(next, row...), rec)
+		env := table.Record{Cols: query.envCols[:len(next)], Vals: next}
+		ok, err := matches(env, src.on)
+		if err != nil || !ok {
+			return err == nil, err
+		}
+		if !last {
+			if st != nil {
+				st.kept++
+			}
+			return query.loop(level+1, next, fn)
+		}
+		if ok, err = matches(env, query.req.Where); err != nil || !ok {
+			return err == nil, err
+		}
+		if st != nil {
+			st.kept++
+		}
+		return fn(env)
+	}
+
+	if src.virtual {
+		for _, rec := range src.rows {
+			if more, err := visit(rec); err != nil || !more {
+				return more, err
+			}
+		}
+		return true, nil
+	}
 	outer := table.Record{Cols: query.envCols[:len(row)], Vals: row}
 	sc := planScan(src.tdef, src.alias, andNodes(src.on, query.req.Where), outer)
 	if err := query.tx.Scan(src.tdef.Name, &sc); err != nil {
@@ -148,40 +200,7 @@ func (query *selectQuery) loop(level int, row []table.Value, fn func(env table.R
 		if err := sc.Deref(&rec); err != nil {
 			return false, err
 		}
-		if st != nil {
-			st.read++
-		}
-		next := make([]table.Value, 0, len(row)+src.width)
-		next = src.appendBlock(append(next, row...), rec)
-		env := table.Record{Cols: query.envCols[:len(next)], Vals: next}
-		ok, err := matches(env, src.on)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			continue
-		}
-		if !last {
-			if st != nil {
-				st.kept++
-			}
-			more, err := query.loop(level+1, next, fn)
-			if err != nil || !more {
-				return more, err
-			}
-			continue
-		}
-		if ok, err = matches(env, query.req.Where); err != nil || !ok {
-			if err != nil {
-				return false, err
-			}
-			continue
-		}
-		if st != nil {
-			st.kept++
-		}
-		more, err := fn(env)
-		if err != nil || !more {
+		if more, err := visit(rec); err != nil || !more {
 			return more, err
 		}
 	}

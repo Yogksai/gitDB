@@ -40,10 +40,16 @@ type KV struct {
 	history []CommittedTX // что меняли недавние коммиты, для поиска конфликтов
 	mutex   sync.Mutex    // Begin Commit Abort по одному
 
-	// снимки для AS OF (см snapshot.go)
-	snaps     btree.BTree // версия -> корень основного дерева, корень snaps в мете
-	snapshots []uint64    // версии в окне по возрастанию
-	keep      int         // сколько последних снимков хранить, KEEP_ALL все
+	// каталог, маленькое дерево рядом с основным, корень в мете (см catalog.go)
+	// снимки для AS OF, ветки, окно снимков
+	catalog   btree.BTree
+	snapshots []uint64             // версии в окне по возрастанию (snapshot.go)
+	keep      int                  // сколько последних снимков хранить, KEEP_ALL все
+	keepSaved bool                 // окно лежит в каталоге, а не просто стоит по умолчанию
+	branch    string               // текущая ветка, ее корень это tree.Root (branch.go)
+	branchPin uint64               // точка ответвления текущей, 0 значит ни с кем не делит страницы
+	branches  map[string]branchRef // остальные ветки
+	ghosts    []ghostPin           // точки ответвления удаленных веток, пока их снимки в окне
 }
 
 var errKeyEmpty = errors.New("key must not be empty")
@@ -95,10 +101,9 @@ func (db *KV) Open() (err error) {
 	db.tree.GetNode = db.pageRead
 	db.tree.NewNode = db.pageAlloc
 	db.tree.DelNode = db.pageFree
-	db.snaps.GetNode = db.pageRead
-	db.snaps.NewNode = db.pageAlloc
-	db.snaps.DelNode = db.pageFree
-	db.keep = KEEP_ALL // пока сверху не сказали сколько, ничего не выкидываем
+	db.catalog.GetNode = db.pageRead
+	db.catalog.NewNode = db.pageAlloc
+	db.catalog.DelNode = db.pageFree
 	db.free.get = db.pageRead
 	db.free.new = db.pageAppend
 	db.free.set = db.pageWrite
@@ -133,7 +138,7 @@ func (db *KV) Open() (err error) {
 	if err := readRoot(db, stat.Size); err != nil {
 		return err
 	}
-	loadSnapshots(db)
+	loadCatalog(db)
 	db.free.SetMaxSeq() // освобожденное в прошлые разы уже можно брать
 	return nil
 }

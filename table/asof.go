@@ -16,9 +16,10 @@ import (
 // снимок держит kv (kv/snapshot.go), тут только обертка:
 //   - транзакция на снимке видит и схемы того времени, @table читается из того же дерева,
 //     так что таблица которую потом удалили видна, а индекс созданный потом нет
-//   - сколько последних коммитов хранить, лежит в @meta keep_commits, kv узнает при Open
+//   - сколько последних коммитов хранить, лежит в каталоге kv, одно на всю базу
+//     (сначала было в @meta, но @meta у каждой ветки своя, а окно общее)
 
-const KEEP_KEY = "keep_commits"
+const KEEP_KEY = "keep_commits" // старое место в @meta, читаем если в каталоге еще пусто
 
 // по умолчанию последние 100 коммитов, это ~16кб на коммит из одной строки,
 // но большой DELETE держит все свои страницы пока не пройдут еще 100 коммитов
@@ -49,7 +50,10 @@ func ParseKeep(text string) (int, error) {
 
 // при Open, до любого коммита (снос после DROP TABLE тоже коммитит и режет окно)
 func (db *DB) loadKeep() error {
-	keep, err := db.KeepCommits()
+	if _, saved := db.kv.Keep(); saved {
+		return nil
+	}
+	keep, err := db.legacyKeep()
 	if err != nil {
 		return err
 	}
@@ -57,7 +61,8 @@ func (db *DB) loadKeep() error {
 	return nil
 }
 
-func (db *DB) KeepCommits() (int, error) {
+// окно из @meta, где оно лежало до веток, иначе по умолчанию
+func (db *DB) legacyKeep() (int, error) {
 	var tx DBTX
 	db.Begin(&tx)
 	defer db.Abort(&tx)
@@ -69,23 +74,17 @@ func (db *DB) KeepCommits() (int, error) {
 	return int(int64(binary.LittleEndian.Uint64(rec.Get("val").Str))), nil
 }
 
-// SetKeepCommits сохраняет окно и сразу отдает его kv
-// уменьшили, значит выпавшие снимки пропадают сразу, их страницы пойдут в дело
+func (db *DB) KeepCommits() (int, error) {
+	keep, _ := db.kv.Keep()
+	return keep, nil
+}
+
+// SetKeepCommits сохраняет окно, уменьшили значит выпавшие снимки пропадают сразу
 func (db *DB) SetKeepCommits(keep int) error {
 	if keep < 0 && keep != kv.KEEP_ALL {
 		return fmt.Errorf("bad keep_commits: %d", keep)
 	}
-	rec := (&Record{}).
-		AddStr("key", []byte(KEEP_KEY)).
-		AddStr("val", binary.LittleEndian.AppendUint64(nil, uint64(int64(keep))))
-	_, err := db.update(func(tx *DBTX) (bool, error) {
-		return dbUpdate(tx, TDEF_META, *rec, btree.MODE_UPSERT)
-	})
-	if err != nil {
-		return err
-	}
-	db.kv.SetKeep(keep)
-	return nil
+	return db.kv.SaveKeep(keep)
 }
 
 // BeginAt транзакция только на чтение, видит базу после коммита id из gitdb_log

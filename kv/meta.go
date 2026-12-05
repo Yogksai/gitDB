@@ -17,7 +17,7 @@ import (
 // 80 байт пишутся одним pwrite, это меньше сектора, так что запись атомарная
 // (ну типа, большинство дисков так умеют)
 //
-// snap_root (корень дерева снимков, см snapshot.go) появился в 004
+// snap_root (корень каталога: снимки, ветки, см catalog.go) появился в 004
 // файлы 003 читаем, там снимков просто нет, а пишем уже 004
 // подняли чтобы старый бинарник не открыл новый файл: про снимки он не знает,
 // раздаст их страницы под свое и AS OF потом прочитает мусор
@@ -28,7 +28,7 @@ const META_SIZE = 80
 
 func saveMeta(db *KV) []byte {
 	free := &db.free
-	return encodeMeta(db.tree.Root, db.page.flushed, free.headPage, free.headSeq, free.tailPage, free.tailSeq, db.version, db.snaps.Root)
+	return encodeMeta(db.tree.Root, db.page.flushed, free.headPage, free.headSeq, free.tailPage, free.tailSeq, db.version, db.catalog.Root)
 }
 
 func encodeMeta(root, used, headPage, headSeq, tailPage, tailSeq, version, snapRoot uint64) []byte {
@@ -48,9 +48,9 @@ func loadMeta(db *KV, data []byte) {
 	db.free.tailPage = binary.LittleEndian.Uint64(data[48:])
 	db.free.tailSeq = binary.LittleEndian.Uint64(data[56:])
 	db.version = binary.LittleEndian.Uint64(data[64:])
-	db.snaps.Root = 0
+	db.catalog.Root = 0
 	if string(data[:16]) == DB_SIG {
-		db.snaps.Root = binary.LittleEndian.Uint64(data[72:])
+		db.catalog.Root = binary.LittleEndian.Uint64(data[72:])
 	}
 }
 
@@ -85,7 +85,7 @@ func readRoot(db *KV, fileSize int64) error {
 	switch {
 	case db.page.flushed < 2 || db.page.flushed > maxPages:
 		return fmt.Errorf("bad meta page: %d pages used, file has %d", db.page.flushed, maxPages)
-	case db.tree.Root >= db.page.flushed || db.snaps.Root >= db.page.flushed:
+	case db.tree.Root >= db.page.flushed || db.catalog.Root >= db.page.flushed:
 		return errors.New("bad meta page: root pointer out of range")
 	case free.headPage == 0 || free.headPage >= db.page.flushed ||
 		free.tailPage == 0 || free.tailPage >= db.page.flushed ||

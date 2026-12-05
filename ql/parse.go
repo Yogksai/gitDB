@@ -42,6 +42,8 @@ type QLFrom struct {
 	Alias string // как таблицу звать в выражениях, по умолчанию ее имя
 	On    QLNode // у первой таблицы, CROSS JOIN и через запятую пусто
 	AsOf  *QLAsOf
+	Call  bool          // gitdb_diff('books', 2, 5), таблица которую считает функция (virtual.go)
+	Args  []table.Value // аргументы, только числа и строки
 }
 
 // FROM books AS OF 4 или AS OF 'a1b2c3', как в oracle (AS OF SCN) и dolt
@@ -120,6 +122,17 @@ type QLShow struct {
 	Name string
 }
 
+// CREATE BRANCH test, от текущей ветки, переключиться это SET gitdb.branch = 'test'
+type QLCreateBranch struct {
+	Name string
+}
+
+// DROP BRANCH [IF EXISTS] test
+type QLDropBranch struct {
+	Name     string
+	IfExists bool
+}
+
 // VACUUM и VACUUM FULL одно и то же, файл переписывается целиком (как VACUUM FULL в postgres)
 type QLVacuum struct{}
 
@@ -173,6 +186,12 @@ func parseStatement(p *Parser) any {
 	switch {
 	case parseKeyword(p, "create", "table"):
 		return parseCreateTable(p)
+	case parseKeyword(p, "create", "branch"):
+		return &QLCreateBranch{Name: parseBranchName(p)}
+	case parseKeyword(p, "drop", "branch"):
+		stmt := &QLDropBranch{IfExists: parseKeyword(p, "if", "exists")}
+		stmt.Name = parseBranchName(p)
+		return stmt
 	case parseKeyword(p, "create", "index"):
 		return parseCreateIndex(p)
 	case parseKeyword(p, "create", "unique", "index"):
@@ -236,6 +255,14 @@ func parseStatement(p *Parser) any {
 	}
 	fail(p, "unknown statement")
 	return nil
+}
+
+// test или 'feature-1' (с дефисом без кавычек это был бы минус)
+func parseBranchName(p *Parser) string {
+	if name, ok := parseString(p); ok {
+		return string(name)
+	}
+	return mustIdent(p)
 }
 
 // gitdb.keep_commits, имя с точкой как у своих настроек в postgres
@@ -787,7 +814,22 @@ func parseFrom(p *Parser, stmt *QLSelect) {
 func parseFromItem(p *Parser) QLFrom {
 	item := QLFrom{Table: mustIdent(p)}
 	item.Alias = item.Table
-	if parseKeyword(p, "as", "of") {
+	if parseKeyword(p, "(") {
+		item.Call = true
+		for !parseKeyword(p, ")") {
+			if len(item.Args) > 0 {
+				expect(p, ",", "expected , or )")
+			}
+			if num, ok := parseNumber(p); ok {
+				item.Args = append(item.Args, table.Value{Type: table.TYPE_INT64, I64: num})
+			} else if str, ok := parseString(p); ok {
+				item.Args = append(item.Args, table.Value{Type: table.TYPE_BYTES, Str: str})
+			} else {
+				fail(p, "function arguments in FROM can only be numbers and strings")
+			}
+		}
+	}
+	if !item.Call && parseKeyword(p, "as", "of") {
 		item.AsOf = &QLAsOf{}
 		if num, ok := parseNumber(p); ok {
 			item.AsOf.Commit = num
