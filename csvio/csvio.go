@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -225,8 +226,10 @@ func Import(db *table.DB, cmd *Copy, input io.Reader) (int, error) {
 	reader.FieldsPerRecord = -1 // количество проверяем сами, чтобы ошибка была понятнее
 	reader.ReuseRecord = true
 
+	message := fmt.Sprintf("\\copy %s FROM '%s'", cmd.Table, filepath.Base(cmd.File))
 	var tx table.DBTX
 	db.Begin(&tx)
+	tx.AddMessage(message)
 	open := true
 	defer func() {
 		if open {
@@ -311,6 +314,7 @@ func Import(db *table.DB, cmd *Copy, input io.Reader) (int, error) {
 			committed += pending
 			pending = 0
 			db.Begin(&tx)
+			tx.AddMessage(message)
 			open = true
 		}
 	}

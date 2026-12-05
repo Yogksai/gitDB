@@ -311,7 +311,7 @@ func Exec(db *table.DB, sql string) (*QLResult, error) {
 	if _, ok := stmt.(*QLVacuum); ok {
 		return execVacuum(db)
 	}
-	return execAutocommit(db, stmt)
+	return execAutocommit(db, stmt, sql)
 }
 
 // VACUUM живет вне транзакций, своя же открытая транзакция ему бы и помешала
@@ -329,9 +329,11 @@ func execVacuum(db *table.DB) (*QLResult, error) {
 // запрос в своей транзакции
 // если внутри что то паникнуло, транзакцию все равно закрываем, иначе она вечно висит в ongoing
 // и free list больше не отдает страницы, панику кидаем дальше, пусть наверху решают
-func execAutocommit(db *table.DB, stmt any) (res *QLResult, err error) {
+// sql идет в сообщение коммита в gitdb_log
+func execAutocommit(db *table.DB, stmt any, sql string) (res *QLResult, err error) {
 	var tx table.DBTX
 	db.Begin(&tx)
+	tx.AddMessage(sql)
 	done := false
 	defer func() {
 		if !done {
@@ -412,7 +414,7 @@ func (s *Session) Exec(sql string) (*QLResult, error) {
 		return execVacuum(s.db)
 	}
 	if s.tx == nil {
-		return execAutocommit(s.db, stmt)
+		return execAutocommit(s.db, stmt, sql)
 	}
 	if s.failed {
 		return nil, errors.New("current transaction is aborted, commands ignored until end of transaction block")
@@ -429,6 +431,10 @@ func (s *Session) Exec(sql string) (*QLResult, error) {
 	if err != nil {
 		s.failed = true
 		return nil, err
+	}
+	// сообщение коммита это все запросы блока, select там только мусор
+	if _, isSelect := stmt.(*QLSelect); !isSelect {
+		s.tx.AddMessage(sql)
 	}
 	return res, nil
 }

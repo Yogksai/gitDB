@@ -328,3 +328,33 @@ func TestVacuumSQL(t *testing.T) {
 	}
 	mustExec(t, db, "vacuum")
 }
+
+// BEGIN ... COMMIT это один коммит, в сообщении все запросы кроме select
+func TestCommitLogSQL(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table kv (k text primary key, v int)")
+
+	session := NewSession(db)
+	defer session.Close()
+	for _, sql := range []string{
+		"begin", "insert into kv values ('a', 1), ('b', 2)", "select * from kv",
+		"update kv set v = 3\n where k = 'a';", "commit",
+		"begin", "delete from kv", "rollback",
+	} {
+		if _, err := session.Exec(sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	res := mustExec(t, db, "select message, changes, rows_added, rows_updated from gitdb_log where rows_added > 0")
+	want := `[insert into kv values ('a', 1), ('b', 2); update kv set v = 3  where k = 'a' kv: +2 ~1 2 1]`
+	if got := rowsString(res); got != want {
+		t.Fatalf("got %s\nwant %s", got, want)
+	}
+	if res := mustExec(t, db, "select count(*) from gitdb_log"); rowsString(res) != "[2]" {
+		t.Fatalf("откат оставил коммит: %s", rowsString(res))
+	}
+	if _, err := Exec(db, "delete from gitdb_log"); err == nil {
+		t.Fatal("delete from gitdb_log прошел")
+	}
+}

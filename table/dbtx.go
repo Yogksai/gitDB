@@ -12,17 +12,22 @@ type DBTX struct {
 	db      *DB
 	tables  map[string]*TableDef // схемы которые эта транзакция уже читала
 	dropped bool                 // был DROP TABLE, после коммита вывезти мусор (см drop.go)
+	changes []*tableChanges      // что поменяли в каких таблицах, уйдет в gitdb_log (см commits.go)
+	message string               // сообщение коммита, обычно сами запросы
 }
 
+// tx могут переиспользовать (csv импорт пачками), так что все поля с нуля,
+// иначе изменения прошлой пачки посчитались бы в новом коммите еще раз
 func (db *DB) Begin(tx *DBTX) {
-	tx.db = db
-	tx.tables = map[string]*TableDef{}
+	*tx = DBTX{db: db, tables: map[string]*TableDef{}}
 	db.kv.Begin(&tx.kv)
 }
 
 // после DROP TABLE сносим ключи сразу, ошибка сноса уже не ошибка коммита,
 // таблицы нет, а мусор довезет следующий Open
+// строка в gitdb_log едет в том же kv коммите что и данные (см commits.go)
 func (db *DB) Commit(tx *DBTX) error {
+	db.prepareCommit(tx)
 	if err := db.kv.Commit(&tx.kv); err != nil {
 		return err
 	}

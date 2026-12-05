@@ -87,9 +87,11 @@ func checkRecord(tdef *TableDef, rec Record, first int) ([]Value, error) {
 	return values, nil
 }
 
+// gitdb_log без @, его читают обычным SELECT, а менять нельзя (isSystemTable)
 var internalTables = map[string]*TableDef{
-	"@meta":  TDEF_META,
-	"@table": TDEF_TABLE,
+	"@meta":     TDEF_META,
+	"@table":    TDEF_TABLE,
+	"gitdb_log": TDEF_COMMIT,
 }
 
 // кэш схем у каждой транзакции свой
@@ -135,19 +137,31 @@ func (tx *DBTX) Upsert(table string, rec Record) (bool, error) {
 }
 
 func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
-	tdef := GetTableDef(tx, table)
-	if tdef == nil {
-		return false, fmt.Errorf("table not found: %s", table)
+	tdef, err := userTable(tx, table)
+	if err != nil {
+		return false, err
 	}
 	return dbUpdate(tx, tdef, rec, mode)
 }
 
 func (tx *DBTX) Delete(table string, rec Record) (bool, error) {
-	tdef := GetTableDef(tx, table)
-	if tdef == nil {
-		return false, fmt.Errorf("table not found: %s", table)
+	tdef, err := userTable(tx, table)
+	if err != nil {
+		return false, err
 	}
 	return dbDelete(tx, tdef, rec)
+}
+
+// таблица которую можно менять, в служебные (@meta, gitdb_log) пишет только сама база
+func userTable(tx *DBTX, table string) (*TableDef, error) {
+	tdef := GetTableDef(tx, table)
+	if tdef == nil {
+		return nil, fmt.Errorf("table not found: %s", table)
+	}
+	if isSystemTable(tdef) {
+		return nil, fmt.Errorf("cannot change system table %s", table)
+	}
+	return tdef, nil
 }
 
 // строку меняем, и индексы за ней
@@ -190,6 +204,12 @@ func dbUpdate(tx *DBTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 			return false, err
 		}
 	}
+	switch {
+	case req.Added:
+		tx.countRow(tdef, 1, 0, 0)
+	case req.Updated:
+		tx.countRow(tdef, 0, 1, 0)
+	}
 	return req.Updated, nil
 }
 
@@ -206,7 +226,11 @@ func dbDelete(tx *DBTX, tdef *TableDef, rec Record) (bool, error) {
 		return false, nil
 	}
 	old := decodeRow(tdef, values[:tdef.PKeys()], req.Old)
-	return true, indexOp(tx, tdef, old, INDEX_DEL)
+	if err := indexOp(tx, tdef, old, INDEX_DEL); err != nil {
+		return false, err
+	}
+	tx.countRow(tdef, 0, 0, 1)
+	return true, nil
 }
 
 // собирает всю строку из pk и закодированного значения
@@ -262,6 +286,9 @@ const TABLE_PREFIX_MIN = 100
 
 // заодно дописывает pk в конец каждого вторичного индекса
 func tableDefCheck(tdef *TableDef) error {
+	if strings.HasPrefix(tdef.Name, "gitdb_") {
+		return fmt.Errorf("table name %s is reserved, gitdb_ is for system tables", tdef.Name)
+	}
 	bad := tdef.Name == "" || strings.HasPrefix(tdef.Name, "@") ||
 		len(tdef.Cols) == 0 || len(tdef.Cols) != len(tdef.Types) ||
 		len(tdef.Indexes) == 0 || len(tdef.Prefixes) != 0
@@ -338,7 +365,11 @@ func (tx *DBTX) TableNew(tdef *TableDef) error {
 	if err := linkParents(tx, tdef); err != nil {
 		return err
 	}
-	return saveTableDef(tx, tdef, btree.MODE_INSERT_ONLY)
+	if err := saveTableDef(tx, tdef, btree.MODE_INSERT_ONLY); err != nil {
+		return err
+	}
+	tx.countDDL(tdef.Name, "create table")
+	return nil
 }
 
 // взять count префиксов подряд из счетчика в @meta
@@ -421,9 +452,9 @@ func indexBackfill(tx *DBTX, tdef *TableDef, i int) error {
 // строки которые уже лежат в таблице надо проиндексировать, иначе индекс будет врать
 // unique значит все колонки cols вместе не повторяются
 func (tx *DBTX) IndexNew(table string, cols []string, unique bool) error {
-	old := GetTableDef(tx, table)
-	if old == nil {
-		return fmt.Errorf("table not found: %s", table)
+	old, err := userTable(tx, table)
+	if err != nil {
+		return err
 	}
 	index := slices.Clone(cols)
 	if len(index) == 0 {
@@ -466,5 +497,13 @@ func (tx *DBTX) IndexNew(table string, cols []string, unique bool) error {
 	if err := indexBackfill(tx, &tdef, len(tdef.Indexes)-1); err != nil {
 		return err
 	}
-	return saveTableDef(tx, &tdef, btree.MODE_UPDATE_ONLY)
+	if err := saveTableDef(tx, &tdef, btree.MODE_UPDATE_ONLY); err != nil {
+		return err
+	}
+	kind := "create index"
+	if unique {
+		kind = "create unique index"
+	}
+	tx.countDDL(table, fmt.Sprintf("%s (%s)", kind, strings.Join(cols, ", ")))
+	return nil
 }

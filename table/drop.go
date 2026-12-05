@@ -30,9 +30,9 @@ func (tx *DBTX) TableDrop(name string) error {
 	if strings.HasPrefix(name, "@") {
 		return fmt.Errorf("cannot drop internal table %s", name)
 	}
-	tdef := GetTableDef(tx, name)
-	if tdef == nil {
-		return fmt.Errorf("table not found: %s", name)
+	tdef, err := userTable(tx, name)
+	if err != nil {
+		return err
 	}
 	for _, child := range tdef.ReferencedBy {
 		if child != name {
@@ -67,6 +67,7 @@ func (tx *DBTX) TableDrop(name string) error {
 		return err
 	}
 	tx.dropped = true
+	tx.countDDL(name, "drop table")
 	return nil
 }
 

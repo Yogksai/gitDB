@@ -179,3 +179,17 @@ func TestExportRoundTrip(t *testing.T) {
 		t.Fatalf("%v %q", err, out.String())
 	}
 }
+
+// каждая пачка это свой коммит в gitdb_log, счетчики прошлой пачки не тащатся в следующую
+func TestImportCommitLog(t *testing.T) {
+	db := openDB(t)
+	data := "1,a,x\n2,b,x\n3,c,x\n"
+	if _, err := Import(db, mustCopy(t, `\copy users from 'dir/users.csv' csv batch 2`), strings.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	got := query(t, db, "select message, changes from gitdb_log where rows_added > 0")
+	want := `\copy users FROM 'users.csv'|users: +2, \copy users FROM 'users.csv'|users: +1`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}

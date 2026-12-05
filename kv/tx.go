@@ -29,6 +29,20 @@ type KVTX struct {
 	pending btree.BTree
 	done    bool
 	reads   []KeyRange // что читали, для поиска конфликтов
+	// OnCommit, вызывается в Commit под мьютексом, см SetCommitHook
+	onCommit CommitHook
+}
+
+// CommitHook получает номер версии которую сейчас закоммитят и основное дерево как оно есть
+// (все прошлые коммиты уже внутри, параллельных нет, мьютекс держим мы)
+// возвращает еще одну пару ключ-значение, она ляжет в дерево вместе с остальными изменениями
+// дерево только читать, и долго тут не сидеть, пока хук работает все коммиты базы стоят
+type CommitHook func(version uint64, committed *btree.BTree) (key []byte, val []byte, err error)
+
+// нужно для gitdb_log, номер коммита и ссылка на прошлый коммит без чтения в транзакции,
+// иначе любые две параллельные записи конфликтовали бы на последнем коммите
+func (tx *KVTX) SetCommitHook(hook CommitHook) {
+	tx.onCommit = hook
 }
 
 // диапазон ключей включительно, одиночный ключ это start == stop
@@ -89,6 +103,10 @@ func (db *KV) Commit(tx *KVTX) error {
 		db.txDone(tx)
 		return ErrConflict
 	}
+	if err := runCommitHook(db, tx); err != nil {
+		db.txDone(tx)
+		return err
+	}
 	db.txDone(tx)
 
 	meta := saveMeta(db)
@@ -113,6 +131,23 @@ func (db *KV) Commit(tx *KVTX) error {
 		return err
 	}
 	db.history = append(db.history, CommittedTX{db.version, writes})
+	return nil
+}
+
+// пару от хука кладем в pending, дальше она едет в дерево как обычная запись
+// итераторов по pending тут уже нет, так что писать в него можно
+func runCommitHook(db *KV, tx *KVTX) error {
+	if tx.onCommit == nil {
+		return nil
+	}
+	key, val, err := tx.onCommit(db.version+1, &db.tree)
+	if err != nil {
+		return err
+	}
+	if err := checkLimits(key, val); err != nil {
+		return err
+	}
+	tx.pending.Insert(key, append([]byte{FLAG_UPDATED}, val...))
 	return nil
 }
 
