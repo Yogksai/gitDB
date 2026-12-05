@@ -71,7 +71,7 @@ func (db *KV) branchesPin() uint64 {
 }
 
 func checkBranchName(name string) error {
-	if name == "" || len(name) > 100 || strings.ContainsAny(name, " \t\n'\"") {
+	if name == "" || len(name) > 100 || strings.ContainsAny(name, " \t\n'\"\x00") {
 		return fmt.Errorf("bad branch name %q", name)
 	}
 	return nil
@@ -92,13 +92,16 @@ func (db *KV) CreateBranch(name string) error {
 	if db.hasBranch(name) {
 		return fmt.Errorf("branch %q already exists", name)
 	}
+	// pin это версия самого коммита CREATE BRANCH: он освобождает только страницы каталога,
+	// общие страницы данных освободят не раньше следующего, то есть строго после pin
+	// (db.version тут не годится: на свежей базе это 0, а 0 значит "нет pin")
 	pin := db.branchPin
 	if pin == 0 {
-		pin = db.version // тут они и разошлись
+		pin = db.version + 1
 	}
 	return db.catalogCommit(func() {
-		db.branches[name] = branchRef{root: db.tree.Root, pin: pin}
-		db.catalog.Insert(branchKey(name), putU64s(db.tree.Root, pin))
+		db.putBranch(name, branchRef{root: db.tree.Root, pin: pin})
+		db.forkBases(name)
 	})
 }
 
@@ -117,6 +120,7 @@ func (db *KV) DropBranch(name string) error {
 	return db.catalogCommit(func() {
 		delete(db.branches, name)
 		db.catalog.Delete(branchKey(name))
+		db.dropBases(name)
 		if ref.pin != 0 {
 			db.ghosts = append(db.ghosts, ghostPin{until: db.version, pin: ref.pin})
 			db.catalog.Insert(ghostKey(db.version), putU64s(ref.pin))
@@ -140,14 +144,19 @@ func (db *KV) Checkout(name string) error {
 		return ErrCheckoutBusy
 	}
 	return db.catalogCommit(func() {
-		db.branches[db.branch] = branchRef{root: db.tree.Root, pin: db.branchPin}
-		db.catalog.Insert(branchKey(db.branch), putU64s(db.tree.Root, db.branchPin))
+		db.putBranch(db.branch, branchRef{root: db.tree.Root, pin: db.branchPin})
 		delete(db.branches, name)
 		db.catalog.Delete(branchKey(name))
 		db.branch, db.branchPin = name, target.pin
 		db.catalog.Insert([]byte{CATALOG_HEAD}, append(putU64s(target.pin), name...))
 		db.tree.Root = target.root
 	})
+}
+
+// не текущая ветка, в память и в каталог
+func (db *KV) putBranch(name string, ref branchRef) {
+	db.branches[name] = ref
+	db.catalog.Insert(branchKey(name), putU64s(ref.root, ref.pin))
 }
 
 type BranchInfo struct {

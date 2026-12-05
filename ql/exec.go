@@ -291,8 +291,8 @@ func execStmt(tx *table.DBTX, stmt any) (*QLResult, error) {
 		return nil, errors.New("SET cannot run inside a transaction block, the setting is saved in the database")
 	case *QLShow:
 		return nil, errors.New("SHOW needs the database, not a transaction")
-	case *QLCreateBranch, *QLDropBranch:
-		return nil, errors.New("CREATE/DROP BRANCH cannot run inside a transaction block")
+	case *QLCreateBranch, *QLDropBranch, *QLMergeBranch:
+		return nil, errors.New("CREATE/DROP/MERGE BRANCH cannot run inside a transaction block")
 	case *QLBegin, *QLCommit, *QLRollback:
 		return nil, errors.New("BEGIN/COMMIT/ROLLBACK only work in a Session")
 	}
@@ -334,6 +334,12 @@ func execOutsideTX(db *table.DB, stmt any) (*QLResult, bool, error) {
 		return res, true, err
 	case *QLCreateBranch:
 		return &QLResult{Tag: "CREATE BRANCH"}, true, db.CreateBranch(req.Name)
+	case *QLMergeBranch:
+		res, err := db.Merge(req.Name)
+		if err != nil {
+			return nil, true, err
+		}
+		return &QLResult{Tag: "MERGE " + res.String()}, true, nil
 	case *QLDropBranch:
 		if req.IfExists && !db.HasBranch(req.Name) {
 			return &QLResult{Tag: "DROP BRANCH"}, true, nil

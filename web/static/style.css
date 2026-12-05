@@ -1,4 +1,4 @@
-/* темная тема, один шрифт, один акцент (кнопка выполнить) */
+/* темная тема, один шрифт, один акцент (кнопка выполнить), diff красным и зеленым как в git */
 :root {
   --bg: #0e1013;
   --panel: #161a1f;
@@ -8,6 +8,9 @@
   --dim: #6c7580;
   --accent: #4cc38a;
   --error: #f07178;
+  --warn: #e5c07b;
+  --add-bg: rgba(76, 195, 138, 0.10);
+  --del-bg: rgba(240, 113, 120, 0.10);
 }
 
 * { box-sizing: border-box; }
@@ -36,7 +39,7 @@ header {
 
 main {
   display: grid;
-  grid-template-columns: 190px minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr) minmax(0, 1fr);
   height: calc(100% - 34px);
 }
 
@@ -60,11 +63,49 @@ section:last-child { border-right: none; }
   text-overflow: ellipsis;
 }
 
-/* список таблиц */
-#table-list { list-style: none; margin: 0; padding: 4px 0; overflow: auto; }
-#table-list li { padding: 2px 12px; cursor: pointer; display: flex; justify-content: space-between; }
-#table-list li:hover { background: var(--panel); }
-#table-list li.active { background: var(--panel); color: var(--bright); }
+.branch-label { color: var(--accent); }
+
+/* вкладки слева */
+#tabs { display: flex; border-bottom: 1px solid var(--line); }
+.tab {
+  flex: 1;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 6px 0;
+  color: var(--dim);
+  font: inherit;
+  cursor: pointer;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--bright); border-bottom-color: var(--accent); }
+.pane { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+
+/* списки слева: таблицы, коммиты, ветки */
+.list { list-style: none; margin: 0; padding: 4px 0; overflow: auto; }
+.list li { padding: 2px 12px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+.list li:hover { background: var(--panel); }
+.list li.active { background: var(--panel); color: var(--bright); }
+.list li.commit { display: block; padding: 4px 12px; border-bottom: 1px solid var(--line); }
+.list li.commit .msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+.list li.commit.active .msg { color: var(--text); }
+.list li .current { color: var(--accent); }
+
+/* коммит и ветка в середине */
+#table-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#detail { padding: 8px 12px; }
+#detail .meta { margin-bottom: 10px; }
+#detail .meta div { white-space: pre-wrap; }
+#detail .message { color: var(--bright); margin: 6px 0; }
+#detail h3 { font: inherit; color: var(--bright); margin: 14px 0 4px; }
+#detail .error { color: var(--error); }
+#detail .actions { display: flex; gap: 16px; margin: 8px 0 12px; }
+.add, .plus { color: var(--accent); }
+.del, .minus { color: var(--error); }
+.mod { color: var(--warn); }
+tr.add td { background: var(--add-bg); color: var(--accent); }
+tr.del td { background: var(--del-bg); color: var(--error); }
+td.mark { color: inherit; text-align: center; padding: 2px 6px; }
 
 /* просмотр таблицы */
 #schema { border-bottom: 1px solid var(--line); white-space: pre-wrap; }
@@ -158,5 +199,6 @@ button.link:disabled { color: var(--dim); cursor: default; }
 @media (max-width: 900px) {
   main { grid-template-columns: 1fr; grid-template-rows: auto 45vh 55vh; height: auto; }
   aside, section { border-right: none; border-bottom: 1px solid var(--line); }
-  #table-list { max-height: 20vh; }
+  .list { max-height: 20vh; }
 }
+.scroll-x { overflow-x: auto; }

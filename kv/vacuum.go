@@ -119,6 +119,7 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 	}
 	syscall.Close(oldFd) // заодно отпускает flock старого файла, новый уже залочен
 	loadMeta(db, meta)
+	loadCatalog(db) // корни веток и общих точек в памяти еще со старыми номерами
 	db.page.nappend = 0
 	clear(db.page.updates)
 	clear(db.page.fresh)
@@ -135,7 +136,7 @@ func (db *KV) Vacuum() (VacuumStats, error) {
 // старый копировать нельзя, там могут остаться снимки которые выпали из окна (trimCatalog
 // уберет их только на следующем коммите), а их страницы давно отданы под другое
 func vacuumCatalog(db *KV, copier *pageCopier) (uint64, error) {
-	entries, err := catalogEntries(db, copier.copyRoot)
+	entries, err := catalogEntries(db, copier.copyRoot, func(ptr uint64) uint64 { return copier.moved[ptr] })
 	if err != nil {
 		return 0, err
 	}

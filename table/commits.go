@@ -69,9 +69,10 @@ func (tx *DBTX) changesOf(name string) *tableChanges {
 	return changes
 }
 
-// служебные строки (@meta, @table, сам лог) не считаем, это не изменения юзера
+// служебные строки (@meta, @table) не считаем, это не изменения юзера
+// чистку лога считаем: иначе она не оставила бы коммита и было бы не видно, кто и когда стер историю
 func (tx *DBTX) countRow(tdef *TableDef, added, updated, deleted int64) {
-	if isSystemTable(tdef) {
+	if isSystemTable(tdef) && tdef != TDEF_COMMIT {
 		return
 	}
 	changes := tx.changesOf(tdef.Name)
@@ -176,6 +177,8 @@ func (db *DB) prepareCommit(tx *DBTX) {
 }
 
 // последняя строка лога в закоммиченном дереве, id и hash, пустой лог это 0 и ""
+// дерево еще без изменений этой транзакции: если она чистит лог, родитель все равно последний коммит до нее,
+// его строки уже нет, но hash цепочки идет дальше (как shallow clone в git, parent есть, а коммита нет)
 // ключи лога это префикс + id, так что последний коммит это последний ключ с этим префиксом
 func lastCommit(committed *btree.BTree) (int64, string) {
 	prefix := encodeKey(nil, TDEF_COMMIT.Prefixes[0], nil)

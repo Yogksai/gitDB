@@ -13,6 +13,7 @@ import (
 //
 //	| ключ                  | значение              | что это                                   |
 //	| 8B версия             | 8B корень             | снимок для AS OF (snapshot.go)             |
+//	| fb имяA 00 имяB       | 8B корень + 8B версия | общая точка пары веток (merge.go)          |
 //	| fc "keep"             | 8B окно               | сколько снимков хранить                    |
 //	| fd 8B until           | 8B pin                | точка удаленной ветки, пока ее снимки живы |
 //	| fe                    | 8B pin + имя          | текущая ветка (branch.go)                  |
@@ -23,6 +24,7 @@ import (
 // поменяла бы тот самый корень, который сохраняем
 
 const (
+	CATALOG_BASE   = 0xfb
 	CATALOG_KEEP   = 0xfc
 	CATALOG_GHOST  = 0xfd
 	CATALOG_HEAD   = 0xfe
@@ -49,11 +51,13 @@ func putU64s(vals ...uint64) []byte {
 	return out
 }
 
-// все что в каталоге в память, при Open и после упавшей записи
+// все что в каталоге в память: при Open, после упавшей записи и после VACUUM (номера страниц другие)
+// окно, если его нет в каталоге, остается каким было в памяти (его мог поставить SetKeep)
 func loadCatalog(db *KV) {
 	db.snapshots = db.snapshots[:0]
-	db.keep, db.keepSaved = KEEP_ALL, false // пока сверху не сказали сколько, ничего не выкидываем
+	db.keepSaved = false
 	db.branch, db.branchPin = DEFAULT_BRANCH, 0
+	db.bases = map[branchPair]mergeBase{}
 	db.branches = map[string]branchRef{}
 	db.ghosts = nil
 	for iter := db.catalog.Seek(nil, btree.CMP_GT); iter.Valid(); iter.Next() {
@@ -65,6 +69,8 @@ func loadCatalog(db *KV) {
 			db.keep, db.keepSaved = int(int64(u64(val, 0))), true
 		case key[0] == CATALOG_GHOST:
 			db.ghosts = append(db.ghosts, ghostPin{until: binary.BigEndian.Uint64(key[1:]), pin: u64(val, 0)})
+		case key[0] == CATALOG_BASE:
+			db.bases[pairOfKey(key)] = mergeBase{root: u64(val, 0), version: u64(val, 1)}
 		case key[0] == CATALOG_HEAD:
 			db.branch, db.branchPin = string(val[8:]), u64(val, 0)
 		case key[0] == CATALOG_BRANCH:
@@ -125,6 +131,12 @@ func (db *KV) SaveKeep(keep int) error {
 	}
 	db.mutex.Lock()
 	defer db.mutex.Unlock()
+	old := db.keep
+	defer func() {
+		if !db.keepSaved || db.keep != keep { // запись упала, каталог откатился
+			db.keep = old
+		}
+	}()
 	return db.catalogCommit(func() {
 		db.catalog.Insert(keepKey, putU64s(uint64(int64(keep))))
 		db.keep, db.keepSaved = keep, true
@@ -141,7 +153,10 @@ func (db *KV) Keep() (int, bool) {
 
 // для VACUUM, все пары каталога с корнями уже в новом файле
 // снимки берем из памяти, а не из дерева: там могут остаться выпавшие из окна, их страницы чужие
-func catalogEntries(db *KV, moveRoot func(uint64) (uint64, error)) ([][2][]byte, error) {
+// общая точка пары сама по себе не корень живого дерева, ее не копируем, а только смотрим куда переехала
+// (movedRoot): если ни от одного живого корня до нее не дойти, ни одна ветка с ней уже не совпадет,
+// такую пару просто выкидываем, merge тогда скажет что ветки разошлись
+func catalogEntries(db *KV, moveRoot func(uint64) (uint64, error), movedRoot func(uint64) uint64) ([][2][]byte, error) {
 	var entries [][2][]byte
 	for _, version := range db.snapshots {
 		old, _ := snapshotRoot(db, version)
@@ -158,12 +173,22 @@ func catalogEntries(db *KV, moveRoot func(uint64) (uint64, error)) ([][2][]byte,
 		entries = append(entries, [2][]byte{ghostKey(ghost.until), putU64s(ghost.pin)})
 	}
 	entries = append(entries, [2][]byte{{CATALOG_HEAD}, append(putU64s(db.branchPin), db.branch...)})
+	roots := map[string]uint64{}
 	for name, ref := range db.branches {
 		root, err := moveRoot(ref.root)
 		if err != nil {
 			return nil, err
 		}
-		entries = append(entries, [2][]byte{branchKey(name), putU64s(root, ref.pin)})
+		roots[name] = root
+	}
+	for name, ref := range db.branches {
+		entries = append(entries, [2][]byte{branchKey(name), putU64s(roots[name], ref.pin)})
+	}
+	// все живые корни уже скопированы, теперь общие точки
+	for pair, base := range db.bases {
+		if root := movedRoot(base.root); root != 0 {
+			entries = append(entries, [2][]byte{pair.key(), putU64s(root, base.version)})
+		}
 	}
 	return entries, nil
 }

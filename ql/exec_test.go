@@ -354,8 +354,8 @@ func TestCommitLogSQL(t *testing.T) {
 	if res := mustExec(t, db, "select count(*) from gitdb_log"); rowsString(res) != "[2]" {
 		t.Fatalf("откат оставил коммит: %s", rowsString(res))
 	}
-	if _, err := Exec(db, "delete from gitdb_log"); err == nil {
-		t.Fatal("delete from gitdb_log прошел")
+	if _, err := Exec(db, "update gitdb_log set message = 'x'"); err == nil {
+		t.Fatal("update gitdb_log прошел") // delete можно, это чистка истории (TestTruncateLog)
 	}
 }
 

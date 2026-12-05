@@ -149,10 +149,15 @@ func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
 	return dbUpdate(tx, tdef, rec, mode)
 }
 
+// из служебных можно удалять только строки gitdb_log, так чистят историю (DELETE FROM gitdb_log WHERE id < 500)
+// добавлять и менять коммиты руками нельзя, иначе журнал врал бы
 func (tx *DBTX) Delete(table string, rec Record) (bool, error) {
-	tdef, err := userTable(tx, table)
-	if err != nil {
-		return false, err
+	tdef := GetTableDef(tx, table)
+	if tdef != TDEF_COMMIT {
+		var err error
+		if tdef, err = userTable(tx, table); err != nil {
+			return false, err
+		}
 	}
 	return dbDelete(tx, tdef, rec)
 }

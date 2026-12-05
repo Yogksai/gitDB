@@ -13,6 +13,9 @@ const state = {
   tables: [],
   current: null, // какая таблица открыта справа
   offset: 0,
+  detail: null, // вместо таблицы открыт коммит {kind: "commit", id} или ветка {kind: "branch", name}
+  branches: [],
+  currentBranch: "",
   history: JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"),
   historyPos: 0,
   draft: "", // что было набрано до того как полезли в историю
@@ -170,7 +173,12 @@ function metaCommand(text) {
         "ctrl+l       очистить экран",
         "↑ ↓          история",
         "",
-        "таблицы слева только для чтения, менять через sql тут",
+        "create branch test; set gitdb.branch = test;   ветка и переход на нее",
+        "merge branch test;   влить test в текущую (пока только fast-forward)",
+        "select * from gitdb_diff('books', 'main', 'test');   что отличается",
+        "delete from gitdb_log where id < 500;   почистить историю коммитов",
+        "",
+        "таблицы, коммиты и ветки слева только для чтения, менять через sql тут",
       ].join("\n"));
       break;
     case "\\dt":
@@ -378,6 +386,8 @@ async function openTable(name, offset) {
   }
   state.current = name;
   state.offset = offset;
+  state.detail = null;
+  showView("table");
   for (const li of $("table-list").children) li.classList.toggle("active", li.textContent === name);
 
   $("viewer-title").textContent = name;
@@ -394,6 +404,7 @@ async function openTable(name, offset) {
 
 function closeTable() {
   state.current = null;
+  showView("table");
   $("viewer-title").textContent = "выбери таблицу слева";
   $("schema").hidden = true;
   $("pager").hidden = true;
@@ -460,14 +471,254 @@ function renderRows(columns, rows) {
 $("prev").addEventListener("click", () => openTable(state.current, Math.max(0, state.offset - PAGE_SIZE)));
 $("next").addEventListener("click", () => openTable(state.current, state.offset + PAGE_SIZE));
 
-// после изменений в консоли перечитываем список и открытую страницу
+// после изменений в консоли перечитываем списки и то что открыто посередине
+// (коммит не перечитываем: он уже не поменяется)
 async function refresh() {
   try {
     await loadTables();
+    await loadBranches();
+    await loadCommits();
     if (state.current) await openTable(state.current, state.offset);
+    else if (state.detail?.kind === "branch") await openBranch(state.detail.name);
   } catch (err) {
     print("ERROR:  " + err.message, "error");
   }
+}
+
+// вкладки слева
+
+function showTab(tab) {
+  for (const button of document.querySelectorAll(".tab")) {
+    button.classList.toggle("active", button.dataset.tab === tab);
+  }
+  for (const name of ["tables", "commits", "branches"]) {
+    $("pane-" + name).hidden = name !== tab;
+  }
+}
+
+for (const button of document.querySelectorAll(".tab")) {
+  button.addEventListener("click", () => showTab(button.dataset.tab));
+}
+
+// посередине либо таблица, либо коммит / ветка
+function showView(view) {
+  $("table-view").hidden = view !== "table";
+  $("detail").hidden = view === "table";
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function plural(n, one, few, many) {
+  const mod10 = n % 10, mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} ${one}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return `${n} ${few}`;
+  return `${n} ${many}`;
+}
+
+// коммиты текущей ветки
+
+function commitItem(commit, onClick) {
+  const li = el("li", "commit");
+  li.dataset.id = commit.id;
+  const head = el("div");
+  head.append(el("span", "", `${commit.id} `), el("span", "dim", commit.hash.slice(0, 8)));
+  const counts = [];
+  if (commit.rows_added) counts.push(el("span", "plus", ` +${commit.rows_added}`));
+  if (commit.rows_updated) counts.push(el("span", "mod", ` ~${commit.rows_updated}`));
+  if (commit.rows_deleted) counts.push(el("span", "minus", ` -${commit.rows_deleted}`));
+  head.append(...counts);
+  li.append(head, el("div", "msg", commit.message.replace(/\s+/g, " ")));
+  li.title = commit.time;
+  li.addEventListener("click", onClick);
+  return li;
+}
+
+async function loadCommits() {
+  const data = await api("/api/commits");
+  const list = $("commit-list");
+  list.textContent = "";
+  for (const commit of data.commits) {
+    const li = commitItem(commit, () => openCommit(commit.id));
+    li.classList.toggle("active", state.detail?.kind === "commit" && state.detail.id === commit.id);
+    list.append(li);
+  }
+  $("no-commits").hidden = data.commits.length > 0;
+}
+
+function markActive(listId, match) {
+  for (const li of $(listId).children) li.classList.toggle("active", match(li));
+}
+
+// коммит: что поменял по сравнению с родителем
+async function openCommit(id) {
+  state.current = null;
+  state.detail = { kind: "commit", id };
+  markActive("table-list", () => false);
+  markActive("commit-list", (li) => Number(li.dataset.id) === id);
+  markActive("branch-list", () => false);
+  showView("detail");
+  $("viewer-title").textContent = `коммит ${id}`;
+  const detail = $("detail");
+  detail.textContent = "";
+  let data;
+  try {
+    data = await api(`/api/commits/${id}`);
+  } catch (err) {
+    // чаще всего коммит или его родитель выпал из окна keep_commits
+    detail.append(el("div", "error", err.message));
+    return;
+  }
+  if (state.detail?.id !== id) return; // пока грузили, кликнули другой
+  const commit = data.commit;
+  $("viewer-title").textContent = `коммит ${commit.id} · ${commit.hash.slice(0, 8)}`;
+
+  const meta = el("div", "meta");
+  meta.append(
+    el("div", "dim", `${commit.time} · родитель ${commit.parent || "нет"} · ${commit.hash}`),
+    el("div", "message", commit.message),
+  );
+  if (commit.changes) meta.append(el("div", "dim", commit.changes));
+  detail.append(meta);
+
+  if (data.tables.length === 0) {
+    detail.append(el("div", "dim", "в пользовательских таблицах ничего не поменялось"));
+  }
+  for (const table of data.tables) renderTableDiff(detail, table);
+}
+
+// + books (новая таблица)   - old (удалена)   ~ books +2 ~1 -1
+function renderTableDiff(detail, table) {
+  const title = el("h3");
+  if (table.status === "added") {
+    title.append(el("span", "plus", `+ ${table.name}`), el("span", "dim", "  новая таблица"));
+  } else if (table.status === "removed") {
+    title.append(el("span", "minus", `- ${table.name}`), el("span", "dim", "  таблица удалена"));
+  } else {
+    title.append(el("span", "mod", `~ ${table.name}`));
+  }
+  const counts = [];
+  if (table.added) counts.push(el("span", "plus", ` +${table.added}`));
+  if (table.changed) counts.push(el("span", "mod", ` ~${table.changed}`));
+  if (table.removed) counts.push(el("span", "minus", ` -${table.removed}`));
+  if (counts.length) title.append(el("span", "", "  "), ...counts);
+  detail.append(title);
+
+  if (table.error) {
+    detail.append(el("div", "error", `колонки поменялись, строки не сравнить (${table.error})`));
+    return;
+  }
+  if (table.rows.length === 0) {
+    if (table.status !== "changed") detail.append(el("div", "dim", "строк нет"));
+    return;
+  }
+  const wrap = el("div", "scroll-x");
+  const tableEl = el("table");
+  const head = tableEl.createTHead().insertRow();
+  head.append(el("th", "", ""));
+  for (const column of table.columns) head.append(el("th", "", column));
+  const body = tableEl.createTBody();
+  // before это строка как была (красная), after как стала (зеленая), как поменянная строка в git diff
+  const marks = { added: ["+", "add"], removed: ["-", "del"], before: ["-", "del"], after: ["+", "add"] };
+  for (const row of table.rows) {
+    const [mark, cls] = marks[row.kind];
+    const tr = body.insertRow();
+    tr.className = cls;
+    const markCell = tr.insertCell();
+    markCell.className = "mark";
+    markCell.textContent = mark;
+    for (const cell of row.cells) {
+      const td = tr.insertCell();
+      td.className = cell.type;
+      td.textContent = cellText(cell);
+    }
+  }
+  wrap.append(tableEl);
+  detail.append(wrap);
+  if (table.total > table.rows.length) {
+    detail.append(el("div", "dim", `показаны первые ${table.rows.length} строк из ${table.total}, остальное через gitdb_diff в консоли`));
+  }
+}
+
+// ветки
+
+async function loadBranches() {
+  const data = await api("/api/branches");
+  state.branches = data.branches;
+  const current = data.branches.find((b) => b.current);
+  state.currentBranch = current ? current.name : "";
+  $("branch-label").textContent = state.currentBranch ? `⎇ ${state.currentBranch}` : "";
+
+  const list = $("branch-list");
+  list.textContent = "";
+  for (const branch of data.branches) {
+    const li = el("li");
+    li.dataset.name = branch.name;
+    li.append(el("span", branch.current ? "current" : "", (branch.current ? "* " : "  ") + branch.name));
+    li.append(el("span", "dim", branch.head ? `${branch.head}` : ""));
+    li.classList.toggle("active", state.detail?.kind === "branch" && state.detail.name === branch.name);
+    li.addEventListener("click", () => openBranch(branch.name));
+    list.append(li);
+  }
+}
+
+// команда уходит в консоль, чтобы было видно что выполнилось и что ответила база
+function runInConsole(sql) {
+  $("input").value = sql;
+  run();
+}
+
+async function openBranch(name) {
+  const branch = state.branches.find((b) => b.name === name);
+  if (!branch) {
+    state.detail = null;
+    closeTable();
+    return;
+  }
+  state.current = null;
+  state.detail = { kind: "branch", name };
+  markActive("table-list", () => false);
+  markActive("commit-list", () => false);
+  markActive("branch-list", (li) => li.dataset.name === name);
+  showView("detail");
+  $("viewer-title").textContent = `ветка ${name}`;
+
+  const data = await api(`/api/commits?branch=${encodeURIComponent(name)}`);
+  if (state.detail?.name !== name) return;
+  const detail = $("detail");
+  detail.textContent = "";
+  const info = [];
+  if (branch.current) info.push("текущая");
+  info.push(branch.head ? `последний коммит ${branch.head}` : "коммитов нет");
+  if (branch.fork) info.push(`ответвлена после ${branch.fork}`);
+  detail.append(el("div", "meta dim", info.join(" · ")));
+
+  // кнопки только подставляют sql в консоль
+  const quoted = `'${name}'`;
+  const actions = el("div", "actions");
+  const action = (text, sql) => {
+    const button = el("button", "link", text);
+    button.type = "button";
+    button.title = sql;
+    button.addEventListener("click", () => runInConsole(sql));
+    actions.append(button);
+  };
+  if (!branch.current) {
+    action("перейти", `set gitdb.branch = ${quoted};`);
+    action(`влить в ${state.currentBranch}`, `merge branch ${quoted};`);
+    action("удалить", `drop branch ${quoted};`);
+  }
+  action("новая ветка отсюда", branch.current ? "create branch new_branch;" : `set gitdb.branch = ${quoted}; create branch new_branch;`);
+  detail.append(actions);
+
+  detail.append(el("div", "dim", data.commits.length ? "коммиты, новые сверху:" : ""));
+  const list = el("ul", "list");
+  for (const commit of data.commits) list.append(commitItem(commit, () => openCommit(commit.id)));
+  detail.append(list);
 }
 
 print("gitdb, sql как в postgres. \\? помощь", "notice");

@@ -1,6 +1,7 @@
 package ql
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,4 +99,88 @@ func TestBranchInSession(t *testing.T) {
 	}
 	session.Exec("rollback")
 	mustExec(t, db, "set gitdb.branch = test")
+}
+
+func TestMergeSQL(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table books (id int primary key, title text)")
+	mustExec(t, db, "insert into books values (1, 'go')")
+	mustExec(t, db, "create branch test")
+	mustExec(t, db, "set gitdb.branch = test")
+	mustExec(t, db, "insert into books values (2, 'sql')")
+	mustExec(t, db, "create table authors (id int primary key)")
+	mustExec(t, db, "set gitdb.branch = main")
+	if tag := mustExec(t, db, "merge branch test").Tag; tag != "MERGE fast-forward" {
+		t.Fatalf("tag %s", tag)
+	}
+	if got := rowsString(mustExec(t, db, "select * from books")); got != "[1 go, 2 sql]" {
+		t.Fatalf("после merge: %s", got)
+	}
+	mustExec(t, db, "select * from authors")
+	// лог тоже пришел из test, как в git после fast-forward
+	if got := rowsString(mustExec(t, db, "select message from gitdb_log order by id desc limit 1")); got != "[create table authors (id int primary key)]" {
+		t.Fatalf("лог: %s", got)
+	}
+	if tag := mustExec(t, db, "merge branch test").Tag; tag != "MERGE already up to date" {
+		t.Fatalf("tag %s", tag)
+	}
+	mustExec(t, db, "insert into books values (3, 'c')")
+	mustExec(t, db, "set gitdb.branch = test")
+	mustExec(t, db, "insert into books values (4, 'rust')")
+	for sql, want := range map[string]string{
+		"merge branch main": "three-way merge is not supported",
+		"merge branch nope": "does not exist",
+		"merge branch test": "into itself",
+	} {
+		if _, err := Exec(db, sql); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: ждали ошибку %q, получили %v", sql, want, err)
+		}
+	}
+}
+
+// чистка журнала: DELETE FROM gitdb_log, сама чистка остается коммитом
+func TestTruncateLog(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	defer db.Close()
+	mustExec(t, db, "create table kv (k int primary key, v int)")
+	for i := range 5 {
+		mustExec(t, db, fmt.Sprintf("insert into kv values (%d, %d)", i, i))
+	}
+	// 1 create, 2-6 insert
+	last := mustExec(t, db, "select id, hash from gitdb_log order by id desc limit 1").Rows[0]
+	if tag := mustExec(t, db, "delete from gitdb_log where id < 5").Tag; tag != "DELETE 4" {
+		t.Fatalf("tag %s", tag)
+	}
+	got := rowsString(mustExec(t, db, "select id, parent, rows_deleted, changes from gitdb_log"))
+	want := fmt.Sprintf("[5 4 0 kv: +1, 6 5 0 kv: +1, 7 %d 4 gitdb_log: -4]", last[0].I64)
+	if got != want {
+		t.Fatalf("после чистки\n got  %s\n want %s", got, want)
+	}
+
+	// все целиком: остается одна строка, сама чистка, ее родитель уже стерт
+	mustExec(t, db, "delete from gitdb_log")
+	got = rowsString(mustExec(t, db, "select id, parent, message from gitdb_log"))
+	if got != "[8 7 delete from gitdb_log]" {
+		t.Fatalf("после полной чистки: %s", got)
+	}
+	// ничего не удалили - коммита нет
+	mustExec(t, db, "delete from gitdb_log where id = 12345")
+	if got := rowsString(mustExec(t, db, "select count(*) from gitdb_log")); got != "[1]" {
+		t.Fatalf("пустая чистка оставила коммит: %s", got)
+	}
+	// добавлять и менять руками все так же нельзя
+	for _, sql := range []string{
+		"insert into gitdb_log values (100, 0, 'x', 'x', 'x', 0, 0, 0, 'x')",
+		"update gitdb_log set message = 'fake'",
+		"drop table gitdb_log",
+	} {
+		if _, err := Exec(db, sql); err == nil || !strings.Contains(err.Error(), "system table") {
+			t.Errorf("%s: %v", sql, err)
+		}
+	}
+	// данные и AS OF не тронуты: снимок коммита 3 жив, хоть строки лога уже нет
+	if got := rowsString(mustExec(t, db, "select count(*) from kv as of 3")); got != "[2]" {
+		t.Errorf("as of 3: %s", got)
+	}
 }

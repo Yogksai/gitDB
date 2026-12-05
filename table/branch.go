@@ -39,6 +39,19 @@ func (db *DB) Checkout(name string) error {
 	return db.purgeDropped()
 }
 
+// Merge влить ветку в текущую, пока только fast-forward (kv/merge.go)
+// после него дерево другое, недовезенный мусор DROP TABLE с той ветки довозим, как после checkout
+func (db *DB) Merge(name string) (kv.MergeResult, error) {
+	res, err := db.kv.MergeFF(name)
+	if err != nil {
+		return 0, branchError(name, err)
+	}
+	if res == kv.MERGE_FAST_FORWARD {
+		err = db.purgeDropped()
+	}
+	return res, err
+}
+
 func (db *DB) CurrentBranch() string {
 	return db.kv.CurrentBranch()
 }
@@ -71,7 +84,11 @@ func (db *DB) Branches() ([]BranchInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, BranchInfo{Name: branch.Name, Current: branch.Current, Head: head, Fork: int64(branch.Pin)})
+		fork := int64(branch.Pin)
+		if fork > 0 {
+			fork-- // pin это версия коммита CREATE BRANCH, а разошлись после предыдущего
+		}
+		list = append(list, BranchInfo{Name: branch.Name, Current: branch.Current, Head: head, Fork: fork})
 	}
 	return list, nil
 }

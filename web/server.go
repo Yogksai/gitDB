@@ -6,6 +6,7 @@
 //	GET  /api/tables/{name}      строки таблицы, ?offset=0&limit=50
 //	POST /api/copy?command=...   \copy t FROM, в теле сам csv (файл выбирают в браузере)
 //	GET  /api/copy?command=...   \copy t TO, отдает csv на скачивание
+//	GET  /api/branches, /api/commits, /api/commits/{id}   история и ветки (history.go)
 //
 // таблицы через веб только читаются, менять можно только через консоль (то есть через /api/query)
 // авторизации нет, поэтому по умолчанию слушаем только localhost
@@ -67,6 +68,9 @@ func New(db *table.DB) *Server {
 	server.mux.HandleFunc("GET /api/tables/{name}", server.handleTableRows)
 	server.mux.HandleFunc("POST /api/copy", server.handleCopyFrom)
 	server.mux.HandleFunc("GET /api/copy", server.handleCopyTo)
+	server.mux.HandleFunc("GET /api/branches", server.handleBranches)
+	server.mux.HandleFunc("GET /api/commits", server.handleCommits)
+	server.mux.HandleFunc("GET /api/commits/{id}", server.handleCommitDiff)
 	go server.sweepLoop()
 	return server
 }

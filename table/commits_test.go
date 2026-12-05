@@ -159,8 +159,8 @@ func TestCommitLogReadOnly(t *testing.T) {
 	if _, err := db.Insert("gitdb_log", row); err == nil {
 		t.Fatal("вставка в gitdb_log прошла")
 	}
-	if _, err := db.Delete("gitdb_log", *(&Record{}).AddInt64("id", 1)); err == nil {
-		t.Fatal("удаление из gitdb_log прошло")
+	if _, err := db.Update("gitdb_log", row); err == nil {
+		t.Fatal("изменение gitdb_log прошло") // удалять можно, это чистка истории (ql TestTruncateLog)
 	}
 	if err := db.IndexNew("gitdb_log", []string{"time"}, false); err == nil {
 		t.Fatal("индекс на gitdb_log создался")

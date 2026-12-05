@@ -127,6 +127,11 @@ type QLCreateBranch struct {
 	Name string
 }
 
+// MERGE BRANCH test, влить test в текущую, пока только fast-forward
+type QLMergeBranch struct {
+	Name string
+}
+
 // DROP BRANCH [IF EXISTS] test
 type QLDropBranch struct {
 	Name     string
@@ -188,6 +193,8 @@ func parseStatement(p *Parser) any {
 		return parseCreateTable(p)
 	case parseKeyword(p, "create", "branch"):
 		return &QLCreateBranch{Name: parseBranchName(p)}
+	case parseKeyword(p, "merge", "branch"):
+		return &QLMergeBranch{Name: parseBranchName(p)}
 	case parseKeyword(p, "drop", "branch"):
 		stmt := &QLDropBranch{IfExists: parseKeyword(p, "if", "exists")}
 		stmt.Name = parseBranchName(p)

@@ -81,7 +81,7 @@ func TestBranchBasic(t *testing.T) {
 	if val, _ := db.Get([]byte("k1")); string(val) != "main" {
 		t.Fatalf("на main k1=%q", val)
 	}
-	if got := fmt.Sprint(db.Branches()); got != "[{main true 0} {test false 1}]" {
+	if got := fmt.Sprint(db.Branches()); got != "[{main true 0} {test false 2}]" {
 		t.Fatalf("ветки %s", got)
 	}
 	if err := db.Checkout("nope"); !errors.Is(err, ErrNoBranch) {
@@ -212,14 +212,20 @@ func TestBranchGhost(t *testing.T) {
 func TestBranchVacuum(t *testing.T) {
 	db := openKV(t, filepath.Join(t.TempDir(), "test.db"))
 	defer db.Close()
+	// много страниц и мусор во free list, чтобы номера после vacuum точно стали другими
 	for i := range 50 {
-		db.Set(fmt.Appendf(nil, "k%03d", i), []byte("main"))
+		db.Set(fmt.Appendf(nil, "k%03d", i), bytes.Repeat([]byte("m"), 500))
 	}
+	db.Set([]byte("k001"), []byte("main"))
 	db.CreateBranch("test")
 	mustCheckout(t, db, "test")
 	db.Set([]byte("k001"), []byte("test"))
 	if _, err := db.Vacuum(); err != nil {
 		t.Fatal(err)
+	}
+	// номера страниц другие, память должна совпадать с каталогом нового файла
+	if val, _ := db.catalog.Get(branchKey("main")); u64(val, 0) != db.branches["main"].root {
+		t.Fatalf("корень main в памяти %d, в каталоге %d", db.branches["main"].root, u64(val, 0))
 	}
 	if val, _ := db.Get([]byte("k001")); string(val) != "test" {
 		t.Fatalf("на test после vacuum k001=%q", val)
